@@ -1658,7 +1658,7 @@ const isIpv6Global = (self: Ipv6Address): boolean => {
  * @see {@link isLoopback} for only loopback addresses
  * @stability unstable
  * @category predicates
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const isGlobal = (self: IpAddress): boolean =>
   isIpv4Address(self) ? isIpv4ValueGlobal(ipv4Value(self)) : isIpv6Global(self)

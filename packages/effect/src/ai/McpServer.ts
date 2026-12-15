@@ -4441,7 +4441,7 @@ export const skill: {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventError =
   | InvalidParams
@@ -4458,7 +4458,7 @@ export type EventError =
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export interface EventPollRequest {
   readonly cursor: string | null
@@ -4471,7 +4471,7 @@ export interface EventPollRequest {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export interface EventStreamRequest {
   readonly cursor: string | null
@@ -4484,7 +4484,7 @@ export interface EventStreamRequest {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export interface EventOccurrence<A> {
   readonly eventId: string
@@ -4500,7 +4500,7 @@ export interface EventOccurrence<A> {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export interface EventPollResult<A> {
   readonly events: ReadonlyArray<EventOccurrence<A>>
@@ -4518,7 +4518,7 @@ export interface EventPollResult<A> {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventStreamItem<A> =
   | ({ readonly _tag: "Event"; readonly cursor: string | null } & EventOccurrence<A>)
@@ -4532,7 +4532,7 @@ export type EventStreamItem<A> =
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export interface EventSubscription<A, R> {
   readonly cursor: string | null
@@ -4547,7 +4547,7 @@ export interface EventSubscription<A, R> {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventPayloadSchema = Schema.Codec<any, { readonly [x: string]: unknown }>
 
@@ -4571,7 +4571,7 @@ export type EventPayloadSchema = Schema.Codec<any, { readonly [x: string]: unkno
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventOptions<Params extends Schema.Codec<any, any>, Payload extends EventPayloadSchema, R> =
   & {
@@ -4598,7 +4598,7 @@ export type EventOptions<Params extends Schema.Codec<any, any>, Payload extends 
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventPollHandler<Params extends Schema.Codec<any, any>, Payload extends EventPayloadSchema, R> = (
   args: Params["Type"],
@@ -4612,7 +4612,7 @@ export type EventPollHandler<Params extends Schema.Codec<any, any>, Payload exte
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export type EventStreamHandler<Params extends Schema.Codec<any, any>, Payload extends EventPayloadSchema, R> = (
   args: Params["Type"],
@@ -4636,7 +4636,7 @@ const DEFAULT_NEXT_POLL_MS = 30_000
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const registerEvent: <
   Params extends Schema.Codec<any, any> = Schema.Struct<{}>,
@@ -4730,7 +4730,7 @@ export const registerEvent: <
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const event = <
   Params extends Schema.Codec<any, any> = Schema.Struct<{}>,
@@ -4744,7 +4744,7 @@ export const event = <
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export class CallbackRejected extends Data.TaggedError("CallbackRejected")<{
   readonly message: string
@@ -4766,7 +4766,7 @@ export class CallbackRejected extends Data.TaggedError("CallbackRejected")<{
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const CallbackGuard = Context.Reference<{
   readonly check: (url: URL) => Effect.Effect<void, CallbackRejected>
@@ -4799,7 +4799,7 @@ export const CallbackGuard = Context.Reference<{
  *
  * @stability experimental
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const layerCallbackGuard = (options?: {
   readonly allowedHosts?: ReadonlyArray<string> | undefined
@@ -4849,7 +4849,7 @@ export const layerCallbackGuard = (options?: {
  *
  * @stability unstable
  * @category events
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const layerEventWebhooks = <R = never>(options: {
   readonly principal: Effect.Effect<string, McpSchema.Forbidden, R>

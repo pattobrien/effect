@@ -6,7 +6,7 @@
  * server-side request forgery through subscriber-supplied callback URLs.
  *
  * @stability unstable
- * @since 4.1.6
+ * @since 4.3.0
  */
 import type * as McpSchema from "effect/ai/McpSchema"
 import * as McpServer from "effect/ai/McpServer"
@@ -69,7 +69,7 @@ import * as NodeDns from "./NodeDns.ts"
  * @see {@link McpServer.layerEventWebhooks} for providing a custom guard and client
  * @stability unstable
  * @category layers
- * @since 4.1.6
+ * @since 4.3.0
  */
 export const layerEventWebhooks = <R = never>(options: {
   readonly principal: Effect.Effect<string, McpSchema.Forbidden, R>

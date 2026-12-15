@@ -91,7 +91,7 @@ export * as NodeHttpServerRequest from "./NodeHttpServerRequest.ts"
 
 /**
  * @stability unstable
- * @since 4.1.6
+ * @since 4.3.0
  */
 export * as NodeMcpServer from "./NodeMcpServer.ts"
 
