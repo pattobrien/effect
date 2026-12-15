@@ -4650,7 +4650,7 @@ export const registerEvent: <
       return yield* Effect.die(new Cause.IllegalArgumentError(`Event ${name}: give it poll, stream or both`))
     }
     const registry = yield* McpServer
-    const { core, globalMiddleware } = internalState.get(registry)!
+    const { core, globalMiddleware } = serverState(registry)
     const services = yield* Effect.context<never>()
     const annotations = options.annotations ?? Context.empty()
     const { invoke, visible } = makeInvoke(services, globalMiddleware)
@@ -4859,7 +4859,7 @@ export const layerEventWebhooks = <R = never>(options: {
   McpServer | HttpClient.HttpClient | McpRequest.From<"Requires", Exclude<R, McpRequestContext>>
 > =>
   Layer.effectDiscard(Effect.gen(function*() {
-    const { core } = internalState.get(yield* McpServer)!
+    const { core } = serverState(yield* McpServer)
     const webhooks = yield* McpWebhooks.make({
       guard: yield* CallbackGuard,
       client: yield* HttpClient.HttpClient
