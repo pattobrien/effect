@@ -61,6 +61,7 @@ import type * as Types from "../Types.ts"
 import * as AiError from "./AiError.ts"
 import * as McpCallbackGuard from "./internal/mcpCallbackGuard.ts"
 import * as McpCore from "./internal/mcpCore.ts"
+import * as McpEvents from "./internal/mcpEvents.ts"
 import * as McpProtocolInternal from "./internal/mcpProtocol.ts"
 import * as McpRuntime from "./internal/mcpRuntime.ts"
 import * as McpSkills from "./internal/mcpSkills.ts"
@@ -4532,6 +4533,21 @@ export interface EventSubscription<A, R> {
 }
 
 /**
+ * Bounds on the heartbeat interval a push stream grants. The client's
+ * suggested `heartbeatMs`, or 30 seconds without one, is clamped into them.
+ * Each bound defaults to the SDK's own: 1 second and 5 minutes. A server
+ * behind a load balancer or proxy with an idle timeout sets `max` below it.
+ *
+ * @stability unstable
+ * @category events
+ * @since 4.1.6
+ */
+export interface EventHeartbeat {
+  readonly min?: Duration.Input | undefined
+  readonly max?: Duration.Input | undefined
+}
+
+/**
  * A schema for an event's `data`. SEP-3415 requires `data` to be a JSON
  * object, so the schema must encode to one, as `Schema.Struct`,
  * `Schema.Class` and `Schema.Record` do.
@@ -4558,7 +4574,8 @@ export type EventPayloadSchema = Schema.Codec<any, { readonly [x: string]: unkno
  * Both handlers receive the client's cursor, `null` to start from now, and
  * own the replay rules: an absent cursor returns no past events, replay starts
  * at whichever is later of the cursor and `maxAgeMs` before now, and
- * `maxEvents` caps a poll's batch.
+ * `maxEvents` caps a poll's batch. `heartbeat` bounds the interval a push
+ * stream grants (see {@link EventHeartbeat}).
  *
  * @stability unstable
  * @category events
@@ -4572,6 +4589,7 @@ export type EventOptions<Params extends Schema.Codec<any, any>, Payload extends 
     readonly payload: Payload
     readonly _meta?: Readonly<Record<string, unknown>> | undefined
     readonly annotations?: Context.Context<never> | undefined
+    readonly heartbeat?: EventHeartbeat | undefined
   }
   & (
     | {
@@ -4640,6 +4658,12 @@ export const registerEvent: <
     if (poll === undefined && stream === undefined) {
       return yield* Effect.die(new Cause.IllegalArgumentError(`Event ${name}: give it poll, stream or both`))
     }
+    const heartbeat = options.heartbeat === undefined ? undefined : McpEvents.heartbeatBounds(options.heartbeat)
+    if (heartbeat !== undefined && !(heartbeat.min > 0 && heartbeat.min <= heartbeat.max)) {
+      return yield* Effect.die(
+        new Cause.IllegalArgumentError(`Event ${name}: its heartbeat needs 0 < min <= max`)
+      )
+    }
     const registry = yield* McpServer
     const { core, globalMiddleware } = serverState(registry)
     const services = yield* Effect.context<never>()
@@ -4676,6 +4700,7 @@ export const registerEvent: <
       isVisible: isEnabled(annotations),
       visible: visible("events/list", name),
       decodeArguments: argumentsOf,
+      heartbeat,
       invoke: (effect, invocation, request) =>
         invoke(effect, invocation, { method: request.method, target: name, payload: request.payload }),
       // Request services come from the middleware `invoke` runs them in.

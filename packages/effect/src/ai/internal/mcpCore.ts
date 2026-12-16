@@ -451,6 +451,8 @@ export interface EventRegistration {
   readonly poll?:
     | ((args: unknown, request: EventPollRequest) => Effect.Effect<EventPollOutcome, EventFailure>)
     | undefined
+  // The heartbeat intervals, in milliseconds, a push stream may grant.
+  readonly heartbeat?: { readonly min: number; readonly max: number } | undefined
   // Runs for the subscription's lifetime: `deliver` takes over once the
   // handler accepts it, so a failure before that is the request's error.
   readonly stream?:

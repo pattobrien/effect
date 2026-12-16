@@ -215,12 +215,29 @@ const MAX_HEARTBEAT_MS = 300_000
 const PENDING_ITEMS = 16
 
 /**
- * The heartbeat interval granted for a suggested one.
+ * The heartbeat interval granted for a suggested one, within the event
+ * type's bounds where it sets them.
  *
  * @internal
  */
-export const grantHeartbeat = (suggested: number | undefined): number =>
-  Math.min(MAX_HEARTBEAT_MS, Math.max(MIN_HEARTBEAT_MS, suggested ?? DEFAULT_HEARTBEAT_MS))
+export const grantHeartbeat = (
+  suggested: number | undefined,
+  bounds: { readonly min: number; readonly max: number } = { min: MIN_HEARTBEAT_MS, max: MAX_HEARTBEAT_MS }
+): number => Math.min(bounds.max, Math.max(bounds.min, suggested ?? DEFAULT_HEARTBEAT_MS))
+
+/**
+ * Event-level heartbeat bounds in milliseconds, each defaulting to the SDK's
+ * own.
+ *
+ * @internal
+ */
+export const heartbeatBounds = (bounds: {
+  readonly min?: Duration.Input | undefined
+  readonly max?: Duration.Input | undefined
+}): { readonly min: number; readonly max: number } => ({
+  min: bounds.min === undefined ? MIN_HEARTBEAT_MS : Duration.toMillis(Duration.fromInputUnsafe(bounds.min)),
+  max: bounds.max === undefined ? MAX_HEARTBEAT_MS : Duration.toMillis(Duration.fromInputUnsafe(bounds.max))
+})
 
 const isJson = Schema.is(Schema.Json)
 

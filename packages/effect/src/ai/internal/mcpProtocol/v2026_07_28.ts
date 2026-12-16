@@ -812,7 +812,6 @@ export const makeHandlers = (
       { client, requestId }: { readonly client: Rpc.ServerClient; readonly requestId: RpcMessage.RequestId }
     ) {
       const subscriptionMetadata = { "io.modelcontextprotocol/subscriptionId": requestId }
-      const heartbeatMs = McpEvents.grantHeartbeat(request.heartbeatMs)
       yield* Effect.raceFirst(
         withEvent("events/stream", request, (registration) =>
           Effect.gen(function*() {
@@ -820,6 +819,7 @@ export const makeHandlers = (
               return yield* McpEvents.unsupportedDelivery("push")
             }
             yield* validateEventHeaders(registration, request.arguments)
+            const heartbeatMs = McpEvents.grantHeartbeat(request.heartbeatMs, registration.heartbeat)
             const send = (tag: string, payload: Readonly<Record<string, unknown>>) =>
               sendNotification(McpSchema.protocolVersion, client.id, {
                 tag,

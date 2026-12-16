@@ -118,6 +118,38 @@ describe("McpServer events", () => {
       assert.deepInclude(event.params, { ...occurrence, name: "incident.created", cursor: "c1" })
     }))
 
+  it.effect("grants a push stream's heartbeat within the event type's bounds", () =>
+    Effect.gen(function*() {
+      const Bounded = McpServer.event({
+        name: "incident.bounded",
+        payload: Incident,
+        heartbeat: { max: "30 seconds" },
+        stream: () => Effect.succeed({ cursor: "c0", items: Stream.never })
+      })
+      const { post } = yield* makeServer(Layer.mergeAll(IncidentCreated, Bounded))
+      const granted = Effect.fnUntraced(function*(name: string, heartbeatMs?: number) {
+        const reader = makeMcpSseReader(
+          yield* post("events/stream", {
+            name,
+            arguments: name === "incident.created" ? { team: "ops" } : {},
+            ...(heartbeatMs === undefined ? {} : { heartbeatMs })
+          })
+        )
+        const active = yield* reader.take()
+        yield* reader.cancel
+        return active.params.heartbeatMs
+      })
+      assert.deepStrictEqual(
+        [
+          yield* granted("incident.bounded", 120_000),
+          yield* granted("incident.bounded", 5_000),
+          yield* granted("incident.bounded"),
+          yield* granted("incident.created", 120_000)
+        ],
+        [30_000, 5_000, 30_000, 120_000]
+      )
+    }))
+
   it.effect("refuses webhook subscriptions when webhooks are not installed", () =>
     Effect.gen(function*() {
       const { call } = yield* makeServer()
