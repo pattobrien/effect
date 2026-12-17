@@ -1513,6 +1513,62 @@ describe("RpcServer", () => {
       ])
     }))
 
+  it.effect("cancels a socket request with a cancellation notification sent later", () =>
+    Effect.gen(function*() {
+      const frames = yield* Queue.unbounded<string>()
+      const writes = yield* Queue.unbounded<string>()
+      const started = yield* Deferred.make<void>()
+      const socket = Socket.make({
+        reader: Effect.succeed({
+          pull: Effect.map(Queue.take(frames), (frame) => [frame] as const),
+          upgrade: () => Effect.fail(new Socket.SocketError({ reason: new Socket.SocketUpgradeError({}) }))
+        }),
+        writer: Effect.succeed({
+          write: (chunk) => typeof chunk === "string" ? Effect.asVoid(Queue.offer(writes, chunk)) : Effect.void,
+          writeAll: () => Effect.void
+        })
+      })
+      const socketServer = SocketServer.SocketServer.of({
+        address: NetAddress.inetAddressFromStringUnsafe("127.0.0.1:0"),
+        run: (handler) => handler(socket).pipe(Effect.orDie, Effect.andThen(Effect.never))
+      })
+      const group = RpcGroup.make(Rpc.make("wait"), Rpc.make("crash"))
+      yield* Layer.launch(
+        RpcServer.layer(group).pipe(
+          Layer.provide(group.toLayer({
+            wait: () => Effect.andThen(Deferred.succeed(started, undefined), Effect.never),
+            crash: () => Effect.die("boom")
+          })),
+          Layer.provide(RpcServer.layerProtocolSocketServer()),
+          Layer.provide(Layer.succeed(SocketServer.SocketServer, socketServer)),
+          Layer.provide(RpcSerialization.layerNdJsonRpc({
+            strict: true,
+            cancellation: { method: "$/cancel_request", error: { code: -32800, message: "Request cancelled" } }
+          }))
+        )
+      ).pipe(Effect.forkScoped)
+      const cancel = (id: number) => `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":${id}}}\n`
+
+      yield* Queue.offer(frames, `{"jsonrpc":"2.0","id":1,"method":"wait"}\n`)
+      yield* Deferred.await(started)
+      yield* Queue.offer(frames, cancel(1))
+      assert.deepStrictEqual(JSON.parse(yield* Queue.take(writes)), {
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32800, message: "Request cancelled" }
+      })
+
+      // A request that already failed is answered once, whatever is cancelled afterwards.
+      yield* Queue.offer(frames, `{"jsonrpc":"2.0","id":2,"method":"crash"}\n`)
+      assert.deepStrictEqual(JSON.parse(yield* Queue.take(writes)), {
+        jsonrpc: "2.0",
+        id: 2,
+        error: { code: -32603, message: "Internal error" }
+      })
+      yield* Queue.offer(frames, cancel(2) + cancel(1) + `{"jsonrpc":"2.0","id":3,"method":"crash"}\n`)
+      assert.strictEqual(JSON.parse(yield* Queue.take(writes)).id, 3)
+    }))
+
   describe("idleTimeout", () => {
     const ping = "{\"_tag\":\"Ping\"}\n"
     const connect = Effect.fnUntraced(function*(options: {
