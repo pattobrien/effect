@@ -567,6 +567,60 @@ describe("RpcServer", () => {
       ])
     }))
 
+  it.effect("should pass undeclared methods to the fallback RPC", () =>
+    Effect.gen(function*() {
+      const output: Array<string> = []
+      const received: Array<unknown> = []
+      class ExtensionFailed extends Schema.Error<ExtensionFailed>("ExtensionFailed")({
+        code: Schema.Literal(-32001),
+        message: Schema.String
+      }) {}
+      const group = RpcGroup.make(
+        Rpc.make("hello", { success: Schema.String }),
+        Rpc.fallback("extension", { error: ExtensionFailed })
+      )
+      const server = yield* Layer.launch(
+        RpcServer.layer(group).pipe(
+          Layer.provide(group.toLayer({
+            hello: () => Effect.succeed("world"),
+            extension: (payload) => {
+              received.push(payload)
+              return payload.method === "_custom/fail"
+                ? Effect.fail(new ExtensionFailed({ code: -32001, message: "Extension failed" }))
+                : Effect.succeed({ echoed: payload.method, params: payload.params })
+            }
+          })),
+          Layer.provide(RpcServer.layerProtocolStdio()),
+          Layer.provide(RpcSerialization.layerNdJsonRpc({ strict: true })),
+          Layer.provide(Stdio.layerTest({
+            stdin: Stream.make(new TextEncoder().encode(
+              `{"jsonrpc":"2.0","id":1,"method":"_custom/extension","params":{"a":1}}\n` +
+                `{"jsonrpc":"2.0","id":2,"method":"hello"}\n` +
+                `{"jsonrpc":"2.0","method":"_custom/notice","params":[1,2]}\n` +
+                `{"jsonrpc":"2.0","id":3,"method":"_custom/fail"}\n` +
+                `{"jsonrpc":"2.0","id":4,"method":"extension","params":{"a":2}}\n` +
+                `{"jsonrpc":"2.0","id":5,"method":5}\n`
+            )),
+            stdout: () => Sink.forEach((data) => Effect.sync(() => output.push(String(data))))
+          }))
+        )
+      ).pipe(Effect.forkScoped)
+      assert.strictEqual(exitCode(yield* Fiber.await(server)), 0)
+      assert.deepStrictEqual(received, [
+        { method: "_custom/extension", params: { a: 1 } },
+        { method: "_custom/notice", params: [1, 2] },
+        { method: "_custom/fail", params: null },
+        { method: "extension", params: { a: 2 } }
+      ])
+      assert.deepStrictEqual(output.join("").trim().split("\n").map((line) => JSON.parse(line)), [
+        { jsonrpc: "2.0", id: 1, result: { echoed: "_custom/extension", params: { a: 1 } } },
+        { jsonrpc: "2.0", id: 2, result: "world" },
+        { jsonrpc: "2.0", id: 3, error: { code: -32001, message: "Extension failed" } },
+        { jsonrpc: "2.0", id: 4, result: { echoed: "extension", params: { a: 2 } } },
+        { jsonrpc: "2.0", id: 5, error: { code: -32601, message: "Method not found" } }
+      ])
+    }))
+
   it.effect("should answer a refused batch or request id with one invalid request error", () =>
     Effect.gen(function*() {
       const output: Array<string> = []

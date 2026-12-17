@@ -1280,6 +1280,121 @@ export const TracingEnabled = Context.Reference<"client" | "server" | "both" | "
   }
 )
 
+/**
+ * Annotation that marks an RPC as the fallback of its group, which receives
+ * and sends the methods the group does not declare.
+ *
+ * **Details**
+ *
+ * The default value is `false`, and `fallback` sets it. A serialized
+ * `RpcServer` uses the first RPC of its group that has it, and a serialized
+ * `RpcClient` reads it from the RPC being called.
+ *
+ * @see {@link fallback} for the constructor that sets this annotation
+ * @stability unstable
+ * @category annotations
+ * @since 4.2.2
+ */
+export const Fallback = Context.Reference<boolean>("effect/rpc/Rpc/Fallback", {
+  defaultValue: () => false
+})
+
+/**
+ * Creates an RPC that stands for every method its group does not declare.
+ *
+ * **When to use**
+ *
+ * Use to accept and call the extension methods of an open protocol, such as
+ * JSON-RPC methods with a reserved prefix, without declaring each one.
+ *
+ * **Details**
+ *
+ * The payload is `{ method, params }`. A serialized `RpcServer` passes a
+ * request or notification whose method the group does not declare to this
+ * RPC's handler, with the method name and its undecoded params. A serialized
+ * `RpcClient` sends the call under `method` with `params` as its payload.
+ * `success` defaults to `Schema.Unknown` and `error` to `Schema.Never`.
+ *
+ * **Gotchas**
+ *
+ * - The tag is only the client method name and the handler key. Without
+ *   serialization, as with `RpcTest`, the RPC travels under its tag.
+ * - A declared method is never passed to the fallback.
+ * - A server uses the first fallback of its group.
+ * - A JSON serialization only accepts JSON values for `params` and for a
+ *   `Schema.Unknown` success, so use `null` instead of `undefined`.
+ *
+ * **Example** (Handling undeclared methods)
+ *
+ * ```ts
+ * import { Effect, Schema } from "effect"
+ * import { Rpc, RpcClient, RpcGroup } from "effect/rpc"
+ *
+ * const group = RpcGroup.make(
+ *   Rpc.make("hello", { success: Schema.String }),
+ *   Rpc.fallback("extension")
+ * )
+ *
+ * // The server receives every method other than "hello" here.
+ * export const handlers = group.toLayer({
+ *   hello: () => Effect.succeed("world"),
+ *   extension: ({ method, params }) => Effect.succeed({ method, params })
+ * })
+ *
+ * // The client sends a request with the method "_custom/extension".
+ * export const program = Effect.gen(function*() {
+ *   const client = yield* RpcClient.make(group)
+ *   return yield* client.extension({ method: "_custom/extension", params: { a: 1 } })
+ * })
+ * ```
+ *
+ * @see {@link Fallback} for the annotation this constructor sets
+ * @stability unstable
+ * @category constructors
+ * @since 4.2.2
+ */
+export const fallback: {
+  <const Tag extends string>(tag: Tag, options?: {
+    readonly success?: undefined
+    readonly error?: undefined
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Schema.Unknown,
+    Schema.Never
+  >
+  <const Tag extends string, Success extends Schema.Top>(tag: Tag, options: {
+    readonly success: Success
+    readonly error?: undefined
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Success,
+    Schema.Never
+  >
+  <const Tag extends string, Error extends Schema.Top>(tag: Tag, options: {
+    readonly success?: undefined
+    readonly error: Error
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Schema.Unknown,
+    Error
+  >
+  <const Tag extends string, Success extends Schema.Top, Error extends Schema.Top>(tag: Tag, options: {
+    readonly success: Success
+    readonly error: Error
+  }): Rpc<Tag, Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>, Success, Error>
+} = <const Tag extends string, Success extends Schema.Top, Error extends Schema.Top>(tag: Tag, options?: {
+  readonly success?: Success | undefined
+  readonly error?: Error | undefined
+}) =>
+  make(tag, {
+    payload: { method: Schema.String, params: Schema.Unknown },
+    success: options?.success ?? Schema.Unknown,
+    error: options?.error ?? Schema.Never
+  }).annotate(Fallback, true)
+
 const WrapperTypeId = "~effect/rpc/Rpc/Wrapper"
 
 /**

@@ -34,6 +34,23 @@ describe("Rpc", () => {
       assert.strictEqual(result, "two")
     }))
 
+  it("fallback fixes the payload and sets the Fallback annotation", () => {
+    const rpc = Rpc.fallback("extension")
+    const typed = Rpc.fallback("typed", { success: Schema.String, error: Schema.Number })
+
+    assert.strictEqual(rpc._tag, "extension")
+    assert.isTrue(Context.get(rpc.annotations, Rpc.Fallback))
+    assert.isFalse(Context.get(Rpc.make("plain").annotations, Rpc.Fallback))
+    assert.deepStrictEqual(Schema.decodeUnknownSync(rpc.payloadSchema)({ method: "_custom", params: [1] }), {
+      method: "_custom",
+      params: [1]
+    })
+    assert.strictEqual(rpc.successSchema, Schema.Unknown)
+    assert.strictEqual(rpc.errorSchema, Schema.Never)
+    assert.strictEqual(typed.successSchema, Schema.String)
+    assert.strictEqual(typed.errorSchema, Schema.Number)
+  })
+
   it("exitSchema uses custom defect schema", () => {
     const rpc = Rpc.make("customDefect", {
       success: Schema.String,
