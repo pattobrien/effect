@@ -35,7 +35,58 @@ const Fails = Rpc.make("Fails", { success: Schema.Never, error: Schema.String })
 type Mixed = typeof GetUser | typeof StreamEvents
 type MixedWithMiddleware = typeof GetUser | typeof AuthedStream
 
+type FallbackPayload = Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>
+
 describe("Rpc", () => {
+  describe("fallback", () => {
+    it("defaults success to Schema.Unknown and error to Schema.Never", () => {
+      expect(Rpc.fallback("extension")).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.Unknown, Schema.Never>
+      >()
+      expect(Rpc.fallback("extension", {})).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.Unknown, Schema.Never>
+      >()
+      expect(Rpc.fallback("extension", { success: undefined, error: undefined })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.Unknown, Schema.Never>
+      >()
+    })
+
+    it("takes success from the options and defaults error to Schema.Never", () => {
+      expect(Rpc.fallback("extension", { success: Schema.String })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.String, Schema.Never>
+      >()
+      expect(Rpc.fallback("extension", { success: Schema.String, error: undefined })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.String, Schema.Never>
+      >()
+    })
+
+    it("takes error from the options and defaults success to Schema.Unknown", () => {
+      expect(Rpc.fallback("extension", { error: Schema.Number })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.Unknown, Schema.Number>
+      >()
+      expect(Rpc.fallback("extension", { success: undefined, error: Schema.Number })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.Unknown, Schema.Number>
+      >()
+    })
+
+    it("takes success and error from the options", () => {
+      expect(Rpc.fallback("extension", { success: Schema.String, error: Schema.Number })).type.toBe<
+        Rpc.Rpc<"extension", FallbackPayload, Schema.String, Schema.Number>
+      >()
+    })
+
+    it("rejects a success or error type argument without its schema", () => {
+      expect(Rpc.fallback<"extension", typeof Schema.String>).type.not.toBeCallableWith("extension")
+      expect(Rpc.fallback<"extension", typeof Schema.String, typeof Schema.Number>).type.not.toBeCallableWith(
+        "extension"
+      )
+      expect(Rpc.fallback<"extension", typeof Schema.String, typeof Schema.Number>).type.not.toBeCallableWith(
+        "extension",
+        { success: Schema.String }
+      )
+    })
+  })
+
   describe("IsStream", () => {
     it("returns true for stream RPCs in a mixed group", () => {
       expect<Rpc.IsStream<Mixed, "StreamEvents">>().type.toBe<true>()

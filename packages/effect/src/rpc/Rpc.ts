@@ -1353,23 +1353,46 @@ export const Fallback = Context.Reference<boolean>("effect/rpc/Rpc/Fallback", {
  * @category constructors
  * @since 4.2.2
  */
-export const fallback = <
-  const Tag extends string,
-  Success extends Schema.Top = Schema.Unknown,
-  Error extends Schema.Top = Schema.Never
->(tag: Tag, options?: {
+export const fallback: {
+  <const Tag extends string>(tag: Tag, options?: {
+    readonly success?: undefined
+    readonly error?: undefined
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Schema.Unknown,
+    Schema.Never
+  >
+  <const Tag extends string, Success extends Schema.Top>(tag: Tag, options: {
+    readonly success: Success
+    readonly error?: undefined
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Success,
+    Schema.Never
+  >
+  <const Tag extends string, Error extends Schema.Top>(tag: Tag, options: {
+    readonly success?: undefined
+    readonly error: Error
+  }): Rpc<
+    Tag,
+    Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
+    Schema.Unknown,
+    Error
+  >
+  <const Tag extends string, Success extends Schema.Top, Error extends Schema.Top>(tag: Tag, options: {
+    readonly success: Success
+    readonly error: Error
+  }): Rpc<Tag, Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>, Success, Error>
+} = <const Tag extends string, Success extends Schema.Top, Error extends Schema.Top>(tag: Tag, options?: {
   readonly success?: Success | undefined
   readonly error?: Error | undefined
-}): Rpc<
-  Tag,
-  Schema.Struct<{ readonly method: Schema.String; readonly params: Schema.Unknown }>,
-  Success,
-  Error
-> =>
+}) =>
   make(tag, {
     payload: { method: Schema.String, params: Schema.Unknown },
-    success: (options?.success ?? Schema.Unknown) as Success,
-    error: (options?.error ?? Schema.Never) as Error
+    success: options?.success ?? Schema.Unknown,
+    error: options?.error ?? Schema.Never
   }).annotate(Fallback, true)
 
 const WrapperTypeId = "~effect/rpc/Rpc/Wrapper"
