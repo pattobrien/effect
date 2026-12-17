@@ -17,6 +17,7 @@ import * as Exit from "../Exit.ts"
 import * as Fiber from "../Fiber.ts"
 import { constVoid } from "../Function.ts"
 import * as Layer from "../Layer.ts"
+import * as Predicate from "../Predicate.ts"
 import * as Queue from "../Queue.ts"
 import * as Result from "../Result.ts"
 import * as Runtime from "../Runtime.ts"
@@ -47,7 +48,8 @@ export interface Protocols {
 
 interface Connection {
   readonly protocols: Protocols
-  readonly receive: (data: Uint8Array | string) => Effect.Effect<void>
+  // Fails when the rest of the connection cannot be read.
+  readonly receive: (data: Uint8Array | string) => Effect.Effect<void, RpcClientError>
   readonly dispatch: (message: FromClientEncoded) => Effect.Effect<void>
   // Fails the client's calls, now and later.
   readonly close: (error: RpcClientError) => Effect.Effect<void>
@@ -121,13 +123,32 @@ const makeConnection = Effect.fnUntraced(function*(transport: {
     }
   }
 
-  const receive = (data: Uint8Array | string): Effect.Effect<void> =>
+  const answerErrors = Effect.suspend(() =>
+    Effect.forEach(
+      errors.splice(0),
+      (error) => respond(ResponseDefectEncoded(encodeDefect(error))),
+      { discard: true }
+    )
+  )
+
+  const receive = (data: Uint8Array | string): Effect.Effect<void, RpcClientError> =>
     Effect.suspend(() => {
       let decoded: ReadonlyArray<FromClientEncoded | FromServerEncoded> = []
       try {
         decoded = parser.decode(data) as ReadonlyArray<FromClientEncoded | FromServerEncoded>
       } catch (cause) {
         errors.push(cause)
+        if (Predicate.isTagged(cause, "MaxBufferSizeExceeded")) {
+          // The message may be a response, and the rest of the stream cannot be framed.
+          return Effect.andThen(
+            answerErrors,
+            Effect.fail(
+              new RpcClientError({
+                reason: new RpcClientDefect({ message: "Error decoding RPC message", cause })
+              })
+            )
+          )
+        }
       }
       let i = 0
       const routed = decoded.length === 0 ? Effect.void : Effect.whileLoop({
@@ -135,16 +156,8 @@ const makeConnection = Effect.fnUntraced(function*(transport: {
         body: () => route(decoded[i++]),
         step: constVoid
       })
-      if (errors.length === 0) return routed
       // A message that is refused does not cost the ones sent with it.
-      return Effect.andThen(
-        Effect.forEach(
-          errors.splice(0),
-          (error) => respond(ResponseDefectEncoded(encodeDefect(error))),
-          { discard: true }
-        ),
-        routed
-      )
+      return errors.length === 0 ? routed : Effect.andThen(answerErrors, routed)
     })
 
   const server = yield* RpcServer.Protocol.make((write_) => {
@@ -227,6 +240,8 @@ const toContext = (protocols: Protocols): Context.Context<RpcClient.Protocol | R
  *
  * A message that cannot be decoded is answered with a defect, which the strict
  * JSON-RPC serializations write as code `-32700` or `-32600` with a `null` id.
+ * A message over the serialization's `maxBufferSize` may be a response, so it
+ * also fails the connection, and the socket is closed with code `1009`.
  *
  * **Example** (Serving and calling a JSON-RPC peer)
  *
@@ -241,7 +256,7 @@ const toContext = (protocols: Protocols): Context.Context<RpcClient.Protocol | R
  *
  * const PeerLive = RpcServer.layer(Local).pipe(
  *   Layer.provide(Local.toLayer({ ping: () => Effect.succeed("pong") })),
- *   Layer.provideMerge(RpcPeer.layerProtocolSocket),
+ *   Layer.provideMerge(RpcPeer.layerProtocolSocket()),
  *   Layer.provide(RpcSerialization.layerNdJsonRpc({ strict: true }))
  * )
  *
@@ -256,11 +271,11 @@ const toContext = (protocols: Protocols): Context.Context<RpcClient.Protocol | R
  * @category protocols
  * @since 4.2.2
  */
-export const makeProtocolSocket: Effect.Effect<
+export const makeProtocolSocket: () => Effect.Effect<
   Protocols,
   never,
   Scope.Scope | RpcSerialization.RpcSerialization | Socket.Socket
-> = Effect.gen(function*() {
+> = Effect.fnUntraced(function*() {
   const socket = yield* Socket.Socket
   const writer = yield* socket.writer
   const connection = yield* makeConnection({
@@ -273,7 +288,10 @@ export const makeProtocolSocket: Effect.Effect<
     while (true) {
       const frames = yield* pull
       for (let i = 0; i < frames.length; i++) {
-        yield* connection.receive(frames[i])
+        yield* Effect.tapError(
+          connection.receive(frames[i]),
+          () => Effect.ignore(writer.write(new Socket.CloseEvent(1009)))
+        )
       }
     }
   }).pipe(
@@ -312,11 +330,11 @@ export const makeProtocolSocket: Effect.Effect<
  * @category layers
  * @since 4.2.2
  */
-export const layerProtocolSocket: Layer.Layer<
+export const layerProtocolSocket = (): Layer.Layer<
   RpcClient.Protocol | RpcServer.Protocol,
   never,
   RpcSerialization.RpcSerialization | Socket.Socket
-> = Layer.effectContext(Effect.map(makeProtocolSocket, toContext))
+> => Layer.effectContext(Effect.map(makeProtocolSocket(), toContext))
 
 /**
  * Creates client and server protocols that read `Stdio.stdin` and write
@@ -341,6 +359,8 @@ export const layerProtocolSocket: Layer.Layer<
  *
  * A message that cannot be decoded is answered with a defect, which the strict
  * JSON-RPC serializations write as code `-32700` or `-32600` with a `null` id.
+ * A message over the serialization's `maxBufferSize` may be a response, so it
+ * is also handled as the end of stdin.
  *
  * **Gotchas**
  *
@@ -356,7 +376,7 @@ export const makeProtocolStdio = Effect.fnUntraced(function*(options?: {
   readonly onStdinEnd?: "drain" | "interrupt" | undefined
 }) {
   const stdio = yield* Stdio
-  const fiber = Fiber.getCurrent()!
+  const fiber = yield* Effect.fiber
   const queue = yield* Queue.bounded<Uint8Array | string, Cause.Done>(8)
   const connection = yield* makeConnection({
     write: (data) => Effect.asVoid(Queue.offer(queue, data)),
@@ -368,10 +388,13 @@ export const makeProtocolStdio = Effect.fnUntraced(function*(options?: {
 
   yield* stdio.stdin.pipe(
     Stream.runForEach(connection.receive),
+    Effect.as(stdinEnded),
+    // Stdin is not read again after a message that cannot be framed.
+    Effect.catchTag("RpcClientError", Effect.succeed),
     Effect.sandbox,
     Effect.tapError(Effect.logError),
     Effect.retry(Schedule.spaced(500)),
-    Effect.andThen(() => connection.close(stdinEnded)),
+    Effect.andThen(connection.close),
     Effect.andThen(() => options?.onStdinEnd === "interrupt" ? Queue.end(queue) : connection.dispatch(constEof)),
     Effect.annotateLogs({ module: "RpcPeer", method: "makeProtocolStdio" }),
     Effect.forkScoped

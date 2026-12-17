@@ -47,10 +47,10 @@ const makeSocket = (
     })
   })
 
-const makeProtocols = (socket: Socket.Socket) =>
-  RpcPeer.makeProtocolSocket.pipe(
+const makeProtocols = (socket: Socket.Socket, serialization = SerializationLive) =>
+  RpcPeer.makeProtocolSocket().pipe(
     Effect.provideService(Socket.Socket, socket),
-    Effect.provide(SerializationLive)
+    Effect.provide(serialization)
   )
 
 // The agent side of a connection: serves `AgentGroup` and calls `EditorGroup`.
@@ -184,6 +184,29 @@ describe("RpcPeer", () => {
         id: 5,
         error: { code: -32800, message: "Request cancelled" }
       })
+    }))
+
+  it.effect("fails the calls of a peer that receives a message over the buffer size", () =>
+    Effect.gen(function*() {
+      const toEditor = yield* Queue.unbounded<string, Socket.SocketError>()
+      const fromEditor = yield* Queue.unbounded<string, Socket.SocketError>()
+      const protocols = yield* makeProtocols(
+        makeSocket(toEditor, fromEditor),
+        RpcSerialization.layerNdJsonRpc({ strict: true, maxBufferSize: 128 })
+      )
+      const agent = yield* RpcClient.make(AgentGroup).pipe(
+        Effect.provideService(RpcClient.Protocol, protocols.client)
+      )
+
+      const pending = yield* agent.initialize().pipe(Effect.flip, Effect.forkChild)
+      const request = JSON.parse(yield* Queue.take(fromEditor))
+      // The response cannot be read, so nothing says which call it answered.
+      yield* Queue.offer(
+        toEditor,
+        JSON.stringify({ jsonrpc: "2.0", id: request.id, result: "x".repeat(256) }) + "\n"
+      )
+      assert.instanceOf(yield* Fiber.join(pending), RpcClientError)
+      assert.instanceOf(yield* Effect.flip(agent.initialize()), RpcClientError)
     }))
 
   it.effect("interrupts the handlers of a peer whose connection closes", () =>
