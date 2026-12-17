@@ -649,7 +649,7 @@ const applyMiddleware = <A, E, R>(
  * @since 4.1.8
  */
 export interface InvalidRequest {
-  readonly reason: "UnknownTag" | "InvalidPayload" | "InvalidHeaders" | "InvalidId"
+  readonly reason: RpcSerialization.InvalidRequestReason
   readonly message: string
   readonly clientId: number
   readonly request: RequestEncoded
@@ -746,6 +746,7 @@ export const make: <Rpcs extends Rpc.Any>(
     run,
     send,
     supportsAck,
+    supportsFatalDefects,
     supportsSpanPropagation,
     supportsTransferables
   } = yield* Protocol
@@ -756,6 +757,7 @@ export const make: <Rpcs extends Rpc.Any>(
   const writeOptions = options?.onRequest ? { onRequest: options.onRequest } : undefined
   const server = yield* makeNoSerialization(group, {
     ...options,
+    disableFatalDefects: options?.disableFatalDefects ?? supportsFatalDefects === false,
     disableClientAcks: !supportsAck,
     disableSpanPropagation: !supportsSpanPropagation,
     onFromServer(response): Effect.Effect<void> {
@@ -1241,6 +1243,14 @@ export class Protocol extends Context.Service<
      * @since 4.2.2
      */
     readonly invalidRequestResponse?: RpcSerialization.RpcSerialization["Service"]["invalidRequestResponse"]
+    /**
+     * Whether a handler defect is sent as a `Defect`, which names no request
+     * and fails every request of the client. When `false`, it is sent as the
+     * exit of its own request. Defaults to `true`.
+     *
+     * @since 4.2.2
+     */
+    readonly supportsFatalDefects?: boolean | undefined
   }
 >()("effect/rpc/RpcServer/Protocol") {
   /**
@@ -1578,7 +1588,8 @@ export const makeProtocolWithHttpEffect: (
       supportsSpanPropagation: false,
       supportsNotifications: includesFraming,
       codecFor: serialization.codecFor,
-      invalidRequestResponse: serialization.invalidRequestResponse
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     })
   })
 
@@ -1830,7 +1841,8 @@ export const makeProtocolStdio = Effect.fnUntraced(function*(options?: {
       supportsSpanPropagation: true,
       supportsNotifications: true,
       codecFor: serialization.codecFor,
-      invalidRequestResponse: serialization.invalidRequestResponse
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     }
   }))
 })
@@ -2080,7 +2092,8 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
       supportsSpanPropagation: true,
       supportsNotifications: true,
       codecFor: serialization.codecFor,
-      invalidRequestResponse: serialization.invalidRequestResponse
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     })
   })
 
