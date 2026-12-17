@@ -49,6 +49,12 @@ export * as RpcMiddleware from "./RpcMiddleware.ts"
 
 /**
  * @stability unstable
+ * @since 4.2.2
+ */
+export * as RpcPeer from "./RpcPeer.ts"
+
+/**
+ * @stability unstable
  * @since 4.0.0
  */
 export * as RpcSchema from "./RpcSchema.ts"
