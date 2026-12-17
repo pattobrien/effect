@@ -639,6 +639,7 @@ const applyMiddleware = <A, E, R>(
  * **Details**
  *
  * `message` is the defect text sent to the client or logged for a notification.
+ * A `Protocol` with `invalidRequestResponse` builds its own reply from it.
  * `request` is the unvalidated envelope delivered by `Protocol`, passed by
  * reference. Its fields can hold values outside their declared types. A
  * notification keeps its wire `id`.
@@ -741,6 +742,7 @@ export const make: <Rpcs extends Rpc.Any>(
     codecFor,
     disconnects,
     end,
+    invalidRequestResponse,
     run,
     send,
     supportsAck,
@@ -970,6 +972,11 @@ export const make: <Rpcs extends Rpc.Any>(
     const reply = () =>
       isNotification
         ? dropNotification(message)
+        : invalidRequestResponse
+        ? Effect.catchCause(
+          Effect.suspend(() => send(client.id, invalidRequestResponse({ reason, message, requestId }))),
+          (cause) => sendDefect(client, Cause.squash(cause))
+        )
         : requestId === undefined
         ? sendDefect(client, message)
         : sendRequestDefect(client, requestId, encodeExit, message)
@@ -1226,6 +1233,14 @@ export class Protocol extends Context.Service<
      * re-passed from the `RpcSerialization` backing this transport.
      */
     readonly codecFor: RpcSerialization.CodecFor
+    /**
+     * Builds the response for a request rejected before dispatch, re-passed
+     * from the `RpcSerialization` backing this transport. When omitted, the
+     * rejection message is sent as a defect.
+     *
+     * @since 4.2.2
+     */
+    readonly invalidRequestResponse?: RpcSerialization.RpcSerialization["Service"]["invalidRequestResponse"]
   }
 >()("effect/rpc/RpcServer/Protocol") {
   /**
@@ -1562,7 +1577,8 @@ export const makeProtocolWithHttpEffect: (
       supportsTransferables: false,
       supportsSpanPropagation: false,
       supportsNotifications: includesFraming,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse
     })
   })
 
@@ -1813,7 +1829,8 @@ export const makeProtocolStdio = Effect.fnUntraced(function*(options?: {
       supportsTransferables: false,
       supportsSpanPropagation: true,
       supportsNotifications: true,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse
     }
   }))
 })
@@ -2062,7 +2079,8 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
       supportsTransferables: false,
       supportsSpanPropagation: true,
       supportsNotifications: true,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse
     })
   })
 
