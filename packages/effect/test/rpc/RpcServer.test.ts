@@ -528,6 +528,45 @@ describe("RpcServer", () => {
       ])
     }))
 
+  it.effect("should answer requests rejected in strict JSON-RPC mode with their error codes", () =>
+    Effect.gen(function*() {
+      const output: Array<string> = []
+      const group = RpcGroup.make(
+        Rpc.make("hello", { payload: { name: Schema.String }, success: Schema.String }),
+        Rpc.make("crash")
+      )
+      const server = yield* Layer.launch(
+        RpcServer.layer(group).pipe(
+          Layer.provide(group.toLayer({
+            hello: ({ name }) => Effect.succeed(`hello ${name}`),
+            crash: () => Effect.die("boom")
+          })),
+          Layer.provide(RpcServer.layerProtocolStdio()),
+          Layer.provide(RpcSerialization.layerNdJsonRpc({ strict: true })),
+          Layer.provide(Stdio.layerTest({
+            stdin: Stream.make(new TextEncoder().encode(
+              `{"jsonrpc":"2.0","id":1,"method":"missing"}\n` +
+                `{"jsonrpc":"2.0","id":2,"method":"hello","params":{"name":1}}\n` +
+                `{"jsonrpc":"2.0","id":true,"method":"hello","params":{"name":"a"}}\n` +
+                `{"jsonrpc":"2.0","method":"missing"}\n` +
+                `{"jsonrpc":"2.0","method":"hello","params":{"name":1}}\n` +
+                `{"jsonrpc":"2.0","id":"a","method":"crash"}\n` +
+                `{"jsonrpc":"2.0","id":3,"method":"hello","params":{"name":"world"}}\n`
+            )),
+            stdout: () => Sink.forEach((data) => Effect.sync(() => output.push(String(data))))
+          }))
+        )
+      ).pipe(Effect.forkScoped)
+      assert.strictEqual(exitCode(yield* Fiber.await(server)), 0)
+      assert.deepStrictEqual(output.join("").trim().split("\n").map((line) => JSON.parse(line)), [
+        { jsonrpc: "2.0", id: 1, error: { code: -32601, message: "Method not found" } },
+        { jsonrpc: "2.0", id: 2, error: { code: -32602, message: "Invalid params" } },
+        { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+        { jsonrpc: "2.0", id: "a", error: { code: -32603, message: "Internal error" } },
+        { jsonrpc: "2.0", id: 3, result: "hello world" }
+      ])
+    }))
+
   it.effect("should drain the response when stdin ends during request startup", () =>
     Effect.gen(function*() {
       const started = yield* Deferred.make<void>()

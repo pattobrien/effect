@@ -81,6 +81,21 @@ export class RpcSerialization extends Context.Service<RpcSerialization, {
    * @since 4.2.1
    */
   readonly supportsControlMessages?: boolean | undefined
+  /**
+   * Builds the response for a request that the server rejects before it
+   * reaches a handler, such as an unknown tag or a payload that fails to
+   * decode. `requestId` is `undefined` when the request has no usable id. When
+   * omitted, the server answers with the rejection message as a defect.
+   *
+   * @since 4.2.2
+   */
+  readonly invalidRequestResponse?:
+    | ((invalid: {
+      readonly reason: InvalidRequestReason
+      readonly message: string
+      readonly requestId: string | number | undefined
+    }) => RpcMessage.FromServerEncoded)
+    | undefined
 }>()("effect/rpc/RpcSerialization") {}
 
 /**
@@ -95,6 +110,15 @@ export interface Parser {
   readonly decode: (data: Uint8Array | string) => ReadonlyArray<unknown>
   readonly encode: (response: unknown) => Uint8Array | string | undefined
 }
+
+/**
+ * Why a server rejects a request before it reaches a handler.
+ *
+ * @stability unstable
+ * @category models
+ * @since 4.2.2
+ */
+export type InvalidRequestReason = "UnknownTag" | "InvalidPayload" | "InvalidHeaders" | "InvalidId"
 
 /**
  * Error raised when a streaming parser retains more data than its configured
@@ -287,6 +311,7 @@ export const jsonRpc = (options?: {
     includesFraming: false,
     codecFor: codecForJson,
     supportsControlMessages: options?.strict !== true,
+    invalidRequestResponse: options?.strict === true ? jsonRpcInvalidRequestResponse : undefined,
     makeUnsafe: (parserOptions) => {
       const strict = options?.strict === true
       const controlMessages = !strict && (options?.controlMessages ?? true)
@@ -329,6 +354,12 @@ export const jsonRpc = (options?: {
  * - Failures use the first typed error with an integer `code` and string
  *   `message`, plus optional `data`. Other failures send code `-32603` with
  *   message `Internal error`.
+ * - A request the server rejects before dispatch is answered with code
+ *   `-32601` for an unknown method, `-32602` for params that fail to decode,
+ *   and `-32600` with a `null` id for an id that is not a string or number.
+ *   The reason is not sent.
+ * - A handler defect is answered with code `-32603` under the id of its
+ *   request, as if the server had set `disableFatalDefects`.
  * - Control messages and stream chunks are not written. Stream RPCs are
  *   unsupported.
  * - Decoding ignores Effect-only extensions, including headers, trace fields,
@@ -349,6 +380,7 @@ export const ndJsonRpc = (options?: {
     includesFraming: true,
     codecFor: codecForJson,
     supportsControlMessages: options?.strict !== true,
+    invalidRequestResponse: options?.strict === true ? jsonRpcInvalidRequestResponse : undefined,
     makeUnsafe: (parserOptions) => {
       const parser = makeNdjson({ maxBufferSize: options?.maxBufferSize }).makeUnsafe(parserOptions)
       const onDecodeError = parserOptions?.onDecodeError
@@ -634,6 +666,31 @@ const jsonRpcDecodeError = (defect: unknown): JsonRpcError | undefined => {
 }
 
 const internalError: JsonRpcError = { code: jsonRpcInternalError, message: "Internal error" }
+
+type InvalidRequest = Parameters<NonNullable<RpcSerialization["Service"]["invalidRequestResponse"]>>[0]
+
+const jsonRpcInvalidRequestErrors: Record<InvalidRequestReason, JsonRpcError> = {
+  UnknownTag: { code: -32601, message: "Method not found" },
+  InvalidPayload: { code: -32602, message: "Invalid params" },
+  InvalidHeaders: { code: -32600, message: "Invalid Request" },
+  InvalidId: { code: -32600, message: "Invalid Request" }
+}
+
+// Encoded as `jsonRpcDecodeError` reads it, so it is answered with a `null` id.
+const invalidRequestDefect: RpcMessage.FromServerEncoded = RpcMessage.ResponseDefectEncoded({
+  name: "JsonRpcDecodeError",
+  message: ""
+})
+
+const jsonRpcInvalidRequestResponse = (invalid: InvalidRequest): RpcMessage.FromServerEncoded =>
+  invalid.requestId === undefined ? invalidRequestDefect : {
+    _tag: "Exit",
+    requestId: invalid.requestId,
+    exit: {
+      _tag: "Failure",
+      cause: [{ _tag: "Fail", error: jsonRpcInvalidRequestErrors[invalid.reason] }]
+    }
+  }
 
 const toJsonRpcError = (
   cause: Extract<RpcMessage.ExitEncoded<unknown, unknown>, { readonly _tag: "Failure" }>["cause"]

@@ -639,6 +639,7 @@ const applyMiddleware = <A, E, R>(
  * **Details**
  *
  * `message` is the defect text sent to the client or logged for a notification.
+ * A `Protocol` with `invalidRequestResponse` builds its own reply from it.
  * `request` is the unvalidated envelope delivered by `Protocol`, passed by
  * reference. Its fields can hold values outside their declared types. A
  * notification keeps its wire `id`.
@@ -648,7 +649,7 @@ const applyMiddleware = <A, E, R>(
  * @since 4.1.8
  */
 export interface InvalidRequest {
-  readonly reason: "UnknownTag" | "InvalidPayload" | "InvalidHeaders" | "InvalidId"
+  readonly reason: RpcSerialization.InvalidRequestReason
   readonly message: string
   readonly clientId: number
   readonly request: RequestEncoded
@@ -741,9 +742,11 @@ export const make: <Rpcs extends Rpc.Any>(
     codecFor,
     disconnects,
     end,
+    invalidRequestResponse,
     run,
     send,
     supportsAck,
+    supportsFatalDefects,
     supportsSpanPropagation,
     supportsTransferables
   } = yield* Protocol
@@ -754,6 +757,7 @@ export const make: <Rpcs extends Rpc.Any>(
   const writeOptions = options?.onRequest ? { onRequest: options.onRequest } : undefined
   const server = yield* makeNoSerialization(group, {
     ...options,
+    disableFatalDefects: options?.disableFatalDefects ?? supportsFatalDefects === false,
     disableClientAcks: !supportsAck,
     disableSpanPropagation: !supportsSpanPropagation,
     onFromServer(response): Effect.Effect<void> {
@@ -970,6 +974,11 @@ export const make: <Rpcs extends Rpc.Any>(
     const reply = () =>
       isNotification
         ? dropNotification(message)
+        : invalidRequestResponse
+        ? Effect.catchCause(
+          Effect.suspend(() => send(client.id, invalidRequestResponse({ reason, message, requestId }))),
+          (cause) => sendDefect(client, Cause.squash(cause))
+        )
         : requestId === undefined
         ? sendDefect(client, message)
         : sendRequestDefect(client, requestId, encodeExit, message)
@@ -1226,6 +1235,22 @@ export class Protocol extends Context.Service<
      * re-passed from the `RpcSerialization` backing this transport.
      */
     readonly codecFor: RpcSerialization.CodecFor
+    /**
+     * Builds the response for a request rejected before dispatch, re-passed
+     * from the `RpcSerialization` backing this transport. When omitted, the
+     * rejection message is sent as a defect.
+     *
+     * @since 4.2.2
+     */
+    readonly invalidRequestResponse?: RpcSerialization.RpcSerialization["Service"]["invalidRequestResponse"]
+    /**
+     * Whether a handler defect is sent as a `Defect`, which names no request
+     * and fails every request of the client. When `false`, it is sent as the
+     * exit of its own request. Defaults to `true`.
+     *
+     * @since 4.2.2
+     */
+    readonly supportsFatalDefects?: boolean | undefined
   }
 >()("effect/rpc/RpcServer/Protocol") {
   /**
@@ -1562,7 +1587,9 @@ export const makeProtocolWithHttpEffect: (
       supportsTransferables: false,
       supportsSpanPropagation: false,
       supportsNotifications: includesFraming,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     })
   })
 
@@ -1813,7 +1840,9 @@ export const makeProtocolStdio = Effect.fnUntraced(function*(options?: {
       supportsTransferables: false,
       supportsSpanPropagation: true,
       supportsNotifications: true,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     }
   }))
 })
@@ -2062,7 +2091,9 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
       supportsTransferables: false,
       supportsSpanPropagation: true,
       supportsNotifications: true,
-      codecFor: serialization.codecFor
+      codecFor: serialization.codecFor,
+      invalidRequestResponse: serialization.invalidRequestResponse,
+      supportsFatalDefects: serialization.supportsControlMessages !== false
     })
   })
 
