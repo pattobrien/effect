@@ -523,6 +523,43 @@ describe("RpcSerialization", () => {
     }])
   })
 
+  it("ndJsonRpc refuses batches and invalid ids when asked to", () => {
+    const errors: Array<unknown> = []
+    const parser = RpcSerialization.ndJsonRpc({ strict: true, batches: false, strictIds: true }).makeUnsafe({
+      onDecodeError: (error) => errors.push(error)
+    })
+    const request = (id: string) => `{"jsonrpc":"2.0","id":${id},"method":"users.get"}\n`
+
+    assert.deepStrictEqual(
+      parser.decode(
+        `[${request("1").trim()}]\n` + request("null") + request("1.5") + request("true") +
+          request("9007199254740993") + request("\"a\"") + request("7") +
+          `{"jsonrpc":"2.0","method":"users.changed"}\n{"jsonrpc":"2.0","id":null,"result":1}\n`
+      ),
+      [
+        { _tag: "Request", id: "a", tag: "users.get", payload: null, headers: [] },
+        { _tag: "Request", id: 7, tag: "users.get", payload: null, headers: [] },
+        { _tag: "Request", id: "", tag: "users.changed", payload: null, headers: [], isNotification: true },
+        { _tag: "Exit", requestId: "", exit: { _tag: "Success", value: 1 } }
+      ]
+    )
+    assert.strictEqual(errors.length, 5)
+    for (const error of errors) assert.instanceOf(error, RpcSerialization.JsonRpcDecodeError)
+  })
+
+  it("ndJsonRpc drops a refused message without a decode error handler and keeps its neighbours", () => {
+    const parser = RpcSerialization.ndJsonRpc({ batches: false, strictIds: true }).makeUnsafe()
+    const request = (id: string) => `{"jsonrpc":"2.0","id":${id},"method":"users.get"}`
+
+    assert.deepStrictEqual(
+      parser.decode(`${request("1")}\n[${request("2")}]\n${request("null")}\n${request("3")}\n`),
+      [
+        { _tag: "Request", id: 1, tag: "users.get", payload: null, headers: [] },
+        { _tag: "Request", id: 3, tag: "users.get", payload: null, headers: [] }
+      ]
+    )
+  })
+
   it("jsonRpc preserves empty string id across decode and encode", () => {
     const parser = RpcSerialization.jsonRpc().makeUnsafe()
     const decoded = parser.decode("{\"jsonrpc\":\"2.0\",\"id\":\"\",\"method\":\"users.get\"}")
