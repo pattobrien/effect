@@ -595,6 +595,45 @@ describe("RpcServer", () => {
       ])
     }))
 
+  it.effect("should interrupt a handler on the cancellation notification and answer with its error", () =>
+    Effect.gen(function*() {
+      const output: Array<string> = []
+      const interrupted = yield* Deferred.make<void>()
+      const group = RpcGroup.make(
+        Rpc.make("wait", { success: Schema.String }),
+        Rpc.make("hello", { success: Schema.String })
+      )
+      const server = yield* Layer.launch(
+        RpcServer.layer(group).pipe(
+          Layer.provide(group.toLayer({
+            wait: () => Effect.onInterrupt(Effect.never, () => Deferred.succeed(interrupted, undefined)),
+            hello: () => Effect.succeed("world")
+          })),
+          Layer.provide(RpcServer.layerProtocolStdio()),
+          Layer.provide(RpcSerialization.layerNdJsonRpc({
+            strict: true,
+            cancellation: { method: "$/cancel_request", error: { code: -32800, message: "Request cancelled" } }
+          })),
+          Layer.provide(Stdio.layerTest({
+            stdin: Stream.make(new TextEncoder().encode(
+              `{"jsonrpc":"2.0","id":1,"method":"wait"}\n` +
+                `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":99}}\n` +
+                `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":1}}\n` +
+                `{"jsonrpc":"2.0","id":2,"method":"hello"}\n`
+            )),
+            stdout: () => Sink.forEach((data) => Effect.sync(() => output.push(String(data))))
+          }))
+        )
+      ).pipe(Effect.forkScoped)
+      assert.strictEqual(exitCode(yield* Fiber.await(server)), 0)
+      assert.isTrue(Deferred.isDoneUnsafe(interrupted))
+      const replies = output.join("").trim().split("\n").map((line) => JSON.parse(line))
+      assert.sameDeepMembers(replies, [
+        { jsonrpc: "2.0", id: 1, error: { code: -32800, message: "Request cancelled" } },
+        { jsonrpc: "2.0", id: 2, result: "world" }
+      ])
+    }))
+
   it.effect("should drain the response when stdin ends during request startup", () =>
     Effect.gen(function*() {
       const started = yield* Deferred.make<void>()
