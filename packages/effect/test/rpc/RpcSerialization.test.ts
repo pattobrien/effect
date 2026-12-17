@@ -1,5 +1,5 @@
 import { afterEach, assert, describe, it } from "@effect/vitest"
-import { Effect, Exit, Layer, Schema, Stream } from "effect"
+import { Effect, Exit, Layer, Predicate, Schema, Stream } from "effect"
 import { SchemaBinary } from "effect/encoding"
 import { HttpRouter } from "effect/http"
 import * as HttpClient from "effect/http/HttpClient"
@@ -635,6 +635,103 @@ describe("RpcSerialization", () => {
   })
 
   describe("strict JSON-RPC 2.0", () => {
+    describe("cancellation", () => {
+      const request = (id: number) => `{"jsonrpc":"2.0","id":${id},"method":"users.get"}\n`
+      const cancel = (id: number) => `{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":${id}}}\n`
+      const interrupted = (requestId: number): RpcMessage.FromServerEncoded => ({
+        _tag: "Exit",
+        requestId,
+        exit: { _tag: "Failure", cause: [{ _tag: "Interrupt", fiberId: undefined }] }
+      })
+      const succeeded = (requestId: number): RpcMessage.FromServerEncoded => ({
+        _tag: "Exit",
+        requestId,
+        exit: { _tag: "Success", value: "done" }
+      })
+      const error = { code: -32800, message: "Request cancelled" }
+
+      it("writes an interrupt as the cancellation notification", () => {
+        const encode = (cancellation: RpcSerialization.JsonRpcCancellation) =>
+          JSON.parse(
+            RpcSerialization.ndJsonRpc({ strict: true, cancellation }).makeUnsafe().encode({
+              _tag: "Interrupt",
+              requestId: 7
+            }) as string
+          )
+
+        assert.deepStrictEqual(encode({ method: "notifications/cancelled" }), {
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 7 }
+        })
+        assert.deepStrictEqual(encode({ method: "$/cancelRequest", params: (id) => ({ id }) }), {
+          jsonrpc: "2.0",
+          method: "$/cancelRequest",
+          params: { id: 7 }
+        })
+      })
+
+      it("reads the cancellation notification as an interrupt of a running request", () => {
+        const parser = RpcSerialization.ndJsonRpc({
+          strict: true,
+          cancellation: {
+            method: "$/cancelRequest",
+            requestId: (params) =>
+              Predicate.hasProperty(params, "id") && typeof params.id === "number" ? params.id : undefined
+          }
+        }).makeUnsafe()
+
+        assert.deepStrictEqual(parser.decode(`{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}\n`), [])
+        assert.strictEqual(parser.decode(request(1)).length, 1)
+        assert.deepStrictEqual(
+          parser.decode(`{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"requestId":1}}\n`),
+          []
+        )
+        assert.deepStrictEqual(parser.decode(`{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}\n`), [
+          { _tag: "Interrupt", requestId: 1 }
+        ])
+        assert.deepStrictEqual(parser.decode(`{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}\n`), [])
+      })
+
+      it("answers a cancelled request with the configured error", () => {
+        const parser = RpcSerialization.ndJsonRpc({
+          strict: true,
+          cancellation: { method: "$/cancel_request", error }
+        }).makeUnsafe()
+        const encode = (message: RpcMessage.FromServerEncoded) => {
+          const encoded = parser.encode(message)
+          return encoded === undefined ? undefined : JSON.parse(encoded as string)
+        }
+
+        parser.decode(request(1) + request(2) + request(3) + cancel(1) + cancel(2))
+        assert.deepStrictEqual(encode(interrupted(1)), { jsonrpc: "2.0", id: 1, error })
+        assert.deepStrictEqual(encode(succeeded(2)), { jsonrpc: "2.0", id: 2, result: "done" })
+        assert.deepStrictEqual(encode(interrupted(3)), {
+          jsonrpc: "2.0",
+          id: 3,
+          error: { code: -32603, message: "Internal error" }
+        })
+        // The interrupt of a cancellation that arrived after the answer.
+        assert.isUndefined(encode(interrupted(2)))
+      })
+
+      it("does not answer a cancelled request without a configured error", () => {
+        const parser = RpcSerialization.ndJsonRpc({
+          strict: true,
+          cancellation: { method: "$/cancel_request" }
+        }).makeUnsafe()
+
+        parser.decode(request(1) + request(2) + request(3) + cancel(1) + cancel(2))
+        assert.isUndefined(parser.encode(interrupted(1)))
+        assert.isUndefined(parser.encode(succeeded(2)))
+        assert.deepStrictEqual(JSON.parse(parser.encode(succeeded(3)) as string), {
+          jsonrpc: "2.0",
+          id: 3,
+          result: "done"
+        })
+      })
+    })
+
     for (
       const [name, serialization, delimiter] of [
         ["jsonRpc", RpcSerialization.jsonRpc({ strict: true }), ""],

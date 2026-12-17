@@ -287,6 +287,52 @@ export const makeNdjson = (options?: StreamOptions): RpcSerialization["Service"]
 export const ndjson: RpcSerialization["Service"] = makeNdjson()
 
 /**
+ * Maps request cancellation to a notification of a protocol built on JSON-RPC
+ * 2.0, for the JSON-RPC serializations.
+ *
+ * **Details**
+ *
+ * Interrupting a client call writes the `method` notification. Receiving it
+ * interrupts the handler of the request it names. That request is then
+ * answered with `error` when it ends interrupted, and as usual when it ends
+ * another way. Without `error`, nothing is written for it.
+ *
+ * `params` builds the notification params and `requestId` reads them back.
+ * They default to `{ requestId }`.
+ *
+ * **Gotchas**
+ *
+ * A cancellation only reaches a request received on the same connection, so
+ * it does not cross HTTP requests.
+ *
+ * **Example** (Cancelling requests like the Agent Client Protocol)
+ *
+ * ```ts
+ * import { RpcSerialization } from "effect/rpc"
+ *
+ * const SerializationLive = RpcSerialization.layerNdJsonRpc({
+ *   strict: true,
+ *   cancellation: {
+ *     method: "$/cancel_request",
+ *     error: { code: -32800, message: "Request cancelled" }
+ *   }
+ * })
+ * ```
+ *
+ * @stability unstable
+ * @category serialization
+ * @since 4.2.2
+ */
+export interface JsonRpcCancellation {
+  readonly method: string
+  readonly params?: ((requestId: string | number) => unknown) | undefined
+  readonly requestId?: ((params: unknown) => string | number | undefined) | undefined
+  readonly error?:
+    | { readonly code: number; readonly message: string; readonly data?: unknown }
+    | undefined
+}
+
+/**
  * Creates a JSON-RPC 2.0 serialization for RPC protocol messages without
  * additional message framing.
  *
@@ -296,7 +342,8 @@ export const ndjson: RpcSerialization["Service"] = makeNdjson()
  * decoded as RPC control messages.
  *
  * Set `strict` to `true` for plain JSON-RPC 2.0 peers. See {@link ndJsonRpc}
- * for what it changes, and for the `batches` and `strictIds` options.
+ * for what it changes, and for the `batches`, `strictIds` and `cancellation`
+ * options.
  *
  * @stability unstable
  * @category serialization
@@ -308,6 +355,7 @@ export const jsonRpc = (options?: {
   readonly strict?: boolean | undefined
   readonly batches?: boolean | undefined
   readonly strictIds?: boolean | undefined
+  readonly cancellation?: JsonRpcCancellation | undefined
 }): RpcSerialization["Service"] =>
   RpcSerialization.of({
     contentType: options?.contentType ?? "application/json",
@@ -317,26 +365,25 @@ export const jsonRpc = (options?: {
     invalidRequestResponse: options?.strict === true ? jsonRpcInvalidRequestResponse : undefined,
     makeUnsafe: (parserOptions) => {
       const strict = options?.strict === true
-      const decodeOptions: JsonRpcDecodeOptions = {
+      const parserState: JsonRpcParserState = {
         controlMessages: !strict && (options?.controlMessages ?? true),
         strict,
         batches: options?.batches !== false,
         strictIds: options?.strictIds === true,
-        onDecodeError: parserOptions?.onDecodeError
+        onDecodeError: parserOptions?.onDecodeError,
+        cancellation: options?.cancellation,
+        inFlight: new Map()
       }
-      const batches = new Map<string | number, {
-        readonly size: number
-        readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
-      }>()
+      const batches: JsonRpcBatches = new Map()
       return {
         decode: (bytes) => {
           const decoded: unknown = JSON.parse(
             typeof bytes === "string" ? bytes : decodeText(bytes)
           )
-          return decodeJsonRpcRaw(decoded, batches, decodeOptions)
+          return decodeJsonRpcRaw(decoded, batches, parserState)
         },
         encode: (response) => {
-          const frames = encodeJsonRpcFrames(response as any, batches, strict)
+          const frames = encodeJsonRpcFrames(response as any, batches, parserState)
           if (frames.length === 0) return undefined
           return JSON.stringify(frames.length === 1 ? frames[0] : frames.flat())
         }
@@ -383,6 +430,9 @@ export const jsonRpc = (options?: {
  * answer it with code `-32600` and a `null` id. `batches` only refuses what is
  * received: a client that batches its HTTP requests still sends arrays.
  *
+ * Set `cancellation` to send and receive request cancellation as a
+ * notification. See {@link JsonRpcCancellation}.
+ *
  * @stability unstable
  * @category serialization
  * @since 4.0.0
@@ -394,6 +444,7 @@ export const ndJsonRpc = (options?: {
   readonly strict?: boolean | undefined
   readonly batches?: boolean | undefined
   readonly strictIds?: boolean | undefined
+  readonly cancellation?: JsonRpcCancellation | undefined
 }): RpcSerialization["Service"] =>
   RpcSerialization.of({
     contentType: options?.contentType ?? "application/json-rpc",
@@ -404,29 +455,28 @@ export const ndJsonRpc = (options?: {
     makeUnsafe: (parserOptions) => {
       const parser = makeNdjson({ maxBufferSize: options?.maxBufferSize }).makeUnsafe(parserOptions)
       const strict = options?.strict === true
-      const decodeOptions: JsonRpcDecodeOptions = {
+      const parserState: JsonRpcParserState = {
         controlMessages: !strict && (options?.controlMessages ?? true),
         strict,
         batches: options?.batches !== false,
         strictIds: options?.strictIds === true,
-        onDecodeError: parserOptions?.onDecodeError
+        onDecodeError: parserOptions?.onDecodeError,
+        cancellation: options?.cancellation,
+        inFlight: new Map()
       }
-      const batches = new Map<string, {
-        readonly size: number
-        readonly responses: Map<string, RpcMessage.FromServerEncoded>
-      }>()
+      const batches: JsonRpcBatches = new Map()
       return ({
         decode: (bytes) => {
           const frames = parser.decode(bytes)
           if (frames.length === 0) return []
           const messages: Array<RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded> = []
           for (let i = 0; i < frames.length; i++) {
-            messages.push(...decodeJsonRpcRaw(frames[i], batches, decodeOptions))
+            messages.push(...decodeJsonRpcRaw(frames[i], batches, parserState))
           }
           return messages
         },
         encode: (response) => {
-          const frames = encodeJsonRpcFrames(response as any, batches, strict)
+          const frames = encodeJsonRpcFrames(response as any, batches, parserState)
           // Keep each batch response on one line.
           return frames.length === 0 ? undefined : parser.encode(frames)
         }
@@ -434,26 +484,37 @@ export const ndJsonRpc = (options?: {
     }
   })
 
-interface JsonRpcDecodeOptions {
+interface JsonRpcParserState {
   readonly controlMessages: boolean
   readonly strict: boolean
   readonly batches: boolean
   readonly strictIds: boolean
   readonly onDecodeError: ((error: unknown) => void) | undefined
+  readonly cancellation: JsonRpcCancellation | undefined
+  // The requests received and not yet answered, and whether the peer cancelled them.
+  readonly inFlight: Map<string | number, boolean>
+}
+
+// The responses of a batch, already encoded. `undefined` marks one that is not written.
+type JsonRpcBatches = Map<string | number, {
+  readonly size: number
+  readonly responses: Map<string | number, JsonRpcMessage | undefined>
+}>
+
+const cancelledRequestId = (params: unknown): string | number | undefined => {
+  const requestId = hasProperty(params, "requestId") ? params.requestId : undefined
+  return typeof requestId === "string" || typeof requestId === "number" ? requestId : undefined
 }
 
 // A message refused by `batches` or `strictIds` is dropped, with or without a handler.
-const refuseJsonRpcMessage = (options: JsonRpcDecodeOptions): void => {
+const refuseJsonRpcMessage = (options: JsonRpcParserState): void => {
   options.onDecodeError?.(new JsonRpcDecodeError())
 }
 
 function decodeJsonRpcRaw(
   decoded: unknown,
-  batches: Map<string | number, {
-    readonly size: number
-    readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
-  }>,
-  options: JsonRpcDecodeOptions
+  batches: JsonRpcBatches,
+  options: JsonRpcParserState
 ) {
   const onDecodeError = options.onDecodeError
   // Without a handler, keep decoding every object as before.
@@ -469,7 +530,7 @@ function decodeJsonRpcRaw(
     }
     const batch = {
       size: 0,
-      responses: new Map<string, RpcMessage.FromServerEncoded>()
+      responses: new Map<string | number, JsonRpcMessage | undefined>()
     }
     const messages: Array<RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded> = []
     for (let i = 0; i < decoded.length; i++) {
@@ -505,7 +566,7 @@ const isStrictJsonRpcId = (id: unknown): boolean => typeof id === "string" || Nu
 // Returns `undefined` when the message is not dispatched.
 function decodeJsonRpcMessage(
   decoded: JsonRpcMessage,
-  options: JsonRpcDecodeOptions
+  options: JsonRpcParserState
 ): RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded | undefined {
   const { controlMessages, strict } = options
   if (Object.hasOwn(decoded, "method")) {
@@ -528,6 +589,19 @@ function decodeJsonRpcMessage(
     if (options.strictIds && Object.hasOwn(request, "id") && !isStrictJsonRpcId(request.id)) {
       refuseJsonRpcMessage(options)
       return undefined
+    }
+    const cancellation = options.cancellation
+    if (cancellation !== undefined) {
+      if (Object.hasOwn(request, "id")) {
+        const id = request.id ?? ""
+        if (typeof id === "string" || typeof id === "number") options.inFlight.set(id, false)
+      } else if (request.method === cancellation.method) {
+        const requestId = (cancellation.requestId ?? cancelledRequestId)(request.params)
+        // Only a request that is still running can be cancelled.
+        if (requestId === undefined || options.inFlight.get(requestId) !== false) return undefined
+        options.inFlight.set(requestId, true)
+        return { _tag: "Interrupt", requestId }
+      }
     }
     return {
       _tag: "Request",
@@ -581,25 +655,24 @@ function decodeJsonRpcMessage(
 
 function encodeJsonRpcRaw(
   response: RpcMessage.FromServerEncoded | RpcMessage.FromClientEncoded,
-  batches: Map<string | number, {
-    readonly size: number
-    readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
-  }>,
-  strict: boolean
+  batches: JsonRpcBatches,
+  state: JsonRpcParserState
 ): JsonRpcMessage | Array<JsonRpcMessage> | undefined {
+  const message = encodeJsonRpcMessage(response, state)
   if (response._tag !== "Exit") {
-    return encodeJsonRpcMessage(response, strict)
+    return message
   }
   const batch = batches.get(response.requestId)
   if (batch) {
     batches.delete(response.requestId)
-    batch.responses.set(response.requestId, response)
+    batch.responses.set(response.requestId, message)
     if (batch.size === batch.responses.size) {
-      return Array.from(batch.responses.values(), (response) => encodeJsonRpcMessage(response, strict)!)
+      const messages = Array.from(batch.responses.values()).filter((message) => message !== undefined)
+      return messages.length === 0 ? undefined : messages
     }
     return undefined
   }
-  return encodeJsonRpcMessage(response, strict)
+  return message
 }
 
 // Each frame is a single message or a completed batch.
@@ -608,16 +681,13 @@ function encodeJsonRpcFrames(
     | RpcMessage.FromServerEncoded
     | RpcMessage.FromClientEncoded
     | Array<RpcMessage.FromServerEncoded | RpcMessage.FromClientEncoded>,
-  batches: Map<string | number, {
-    readonly size: number
-    readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
-  }>,
-  strict: boolean
+  batches: JsonRpcBatches,
+  state: JsonRpcParserState
 ): Array<JsonRpcMessage | Array<JsonRpcMessage>> {
   const responses = Array.isArray(response) ? response : [response]
   const frames: Array<JsonRpcMessage | Array<JsonRpcMessage>> = []
   for (let i = 0; i < responses.length; i++) {
-    const frame = encodeJsonRpcRaw(responses[i], batches, strict)
+    const frame = encodeJsonRpcRaw(responses[i], batches, state)
     if (frame !== undefined) frames.push(frame)
   }
   return frames
@@ -625,7 +695,7 @@ function encodeJsonRpcFrames(
 
 function encodeJsonRpcMessage(
   response: RpcMessage.FromServerEncoded | RpcMessage.FromClientEncoded,
-  strict: boolean
+  { cancellation, inFlight, strict }: JsonRpcParserState
 ): JsonRpcMessage | undefined {
   switch (response._tag) {
     case "Request":
@@ -649,9 +719,21 @@ function encodeJsonRpcMessage(
         spanId: response.spanId,
         sampled: response.sampled
       }
+    case "Interrupt":
+      if (cancellation !== undefined) {
+        return {
+          jsonrpc: "2.0",
+          method: cancellation.method,
+          params: cancellation.params ? cancellation.params(response.requestId) : { requestId: response.requestId }
+        }
+      }
+      return strict ? undefined : {
+        jsonrpc: "2.0",
+        method: "@effect/rpc/Interrupt",
+        params: { requestId: response.requestId }
+      }
     case "Ping":
     case "Pong":
-    case "Interrupt":
     case "Ack":
     case "Eof":
       return strict ? undefined : {
@@ -667,6 +749,19 @@ function encodeJsonRpcMessage(
         result: response.values
       }
     case "Exit": {
+      if (cancellation !== undefined) {
+        const wasCancelled = inFlight.get(response.requestId)
+        inFlight.delete(response.requestId)
+        if (wasCancelled === undefined) {
+          // A cancellation that raced the answer interrupts a request that is already answered.
+          if (isInterrupted(response.exit)) return undefined
+        } else if (wasCancelled) {
+          if (cancellation.error === undefined) return undefined
+          if (isInterrupted(response.exit)) {
+            return { jsonrpc: "2.0", id: response.requestId, error: cancellation.error }
+          }
+        }
+      }
       if (response.exit._tag === "Success") {
         return {
           jsonrpc: "2.0",
@@ -705,6 +800,9 @@ function encodeJsonRpcMessage(
       return {} as never
   }
 }
+
+const isInterrupted = (exit: RpcMessage.ExitEncoded<unknown, unknown>): boolean =>
+  exit._tag === "Failure" && exit.cause.length > 0 && exit.cause.every((failure) => failure._tag === "Interrupt")
 
 const jsonRpcInternalError = -32603
 
@@ -904,6 +1002,7 @@ export const layerJsonRpc = (options?: {
   readonly strict?: boolean | undefined
   readonly batches?: boolean | undefined
   readonly strictIds?: boolean | undefined
+  readonly cancellation?: JsonRpcCancellation | undefined
 }): Layer.Layer<RpcSerialization> => Layer.succeed(RpcSerialization)(jsonRpc(options))
 
 /**
@@ -921,6 +1020,7 @@ export const layerNdJsonRpc = (options?: {
   readonly strict?: boolean | undefined
   readonly batches?: boolean | undefined
   readonly strictIds?: boolean | undefined
+  readonly cancellation?: JsonRpcCancellation | undefined
 }): Layer.Layer<RpcSerialization> => Layer.succeed(RpcSerialization)(ndJsonRpc(options))
 
 /**

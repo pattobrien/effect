@@ -1850,6 +1850,51 @@ describe("RpcClient", () => {
       assert.strictEqual(error.message, "Method not found")
     }))
 
+  it.effect("sends the cancellation notification when a strict JSON-RPC call is interrupted", () =>
+    Effect.gen(function*() {
+      const frames = yield* Queue.unbounded<string>()
+      const sent = yield* Queue.unbounded<string>()
+      const socket = Socket.make({
+        reader: Effect.succeed({
+          pull: Queue.take(frames).pipe(Effect.map((frame) => [frame] as const)),
+          upgrade: Socket.SocketUpgradeError.unsupported
+        }),
+        writer: Effect.succeed({
+          write: (data) => typeof data === "string" ? Effect.asVoid(Queue.offer(sent, data)) : Effect.void,
+          writeAll: () => Effect.void
+        })
+      })
+      const protocol = yield* RpcClient.makeProtocolSocket().pipe(
+        Effect.provideService(Socket.Socket, socket),
+        Effect.provide(RpcSerialization.layerNdJsonRpc({
+          strict: true,
+          cancellation: { method: "$/cancel_request", error: { code: -32800, message: "Request cancelled" } }
+        }))
+      )
+      const client = yield* RpcClient.make(PlainJsonRpcGroup).pipe(
+        Effect.provideService(RpcClient.Protocol, protocol)
+      )
+
+      const ping = yield* client.Ping().pipe(Effect.forkChild)
+      const request = JSON.parse(yield* Queue.take(sent))
+      yield* Fiber.interrupt(ping)
+      assert.deepStrictEqual(JSON.parse(yield* Queue.take(sent)), {
+        jsonrpc: "2.0",
+        method: "$/cancel_request",
+        params: { requestId: request.id }
+      })
+
+      // The peer's answer to the cancelled request is ignored.
+      yield* Queue.offer(
+        frames,
+        JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32800, message: "Request cancelled" } }) + "\n"
+      )
+      const next = yield* client.Ping().pipe(Effect.forkChild)
+      const nextRequest = JSON.parse(yield* Queue.take(sent))
+      yield* Queue.offer(frames, JSON.stringify({ jsonrpc: "2.0", id: nextRequest.id, result: null }) + "\n")
+      assert.isUndefined(yield* Fiber.join(next))
+    }))
+
   it.effect("sends strict JSON-RPC notifications over HTTP", () =>
     Effect.gen(function*() {
       const sentBodies: Array<unknown> = []
