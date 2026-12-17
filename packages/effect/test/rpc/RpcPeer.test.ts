@@ -209,6 +209,33 @@ describe("RpcPeer", () => {
       assert.instanceOf(yield* Effect.flip(agent.initialize()), RpcClientError)
     }))
 
+  it.effect("passes undeclared methods between peers through a fallback RPC", () =>
+    Effect.gen(function*() {
+      const toLeft = yield* Queue.unbounded<string, Socket.SocketError>()
+      const toRight = yield* Queue.unbounded<string, Socket.SocketError>()
+      const notices = yield* Queue.unbounded<unknown>()
+      const Extensions = RpcGroup.make(Rpc.fallback("extension"))
+      const makeSide = Effect.fnUntraced(function*(socket: Socket.Socket) {
+        const protocols = yield* makeProtocols(socket)
+        yield* RpcServer.make(Extensions).pipe(
+          Effect.provideService(RpcServer.Protocol, protocols.server),
+          Effect.provide(Extensions.toLayerHandler("extension", (call) =>
+            call.method === "_custom/echo" ? Effect.succeed(call) : Effect.as(Queue.offer(notices, call), null))),
+          Effect.forkScoped
+        )
+        return yield* RpcClient.make(Extensions).pipe(Effect.provideService(RpcClient.Protocol, protocols.client))
+      })
+      const left = yield* makeSide(makeSocket(toLeft, toRight))
+      const right = yield* makeSide(makeSocket(toRight, toLeft))
+
+      assert.deepStrictEqual(yield* left.extension({ method: "_custom/echo", params: { a: 1 } }), {
+        method: "_custom/echo",
+        params: { a: 1 }
+      })
+      yield* right.extension({ method: "_custom/notice", params: [1, 2] }, { discard: true })
+      assert.deepStrictEqual(yield* Queue.take(notices), { method: "_custom/notice", params: [1, 2] })
+    }))
+
   it.effect("interrupts the handlers of a peer whose connection closes", () =>
     Effect.gen(function*() {
       const toAgent = yield* Queue.unbounded<string, Socket.SocketError>()

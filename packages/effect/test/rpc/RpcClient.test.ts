@@ -241,6 +241,11 @@ const PlainJsonRpcGroup = RpcGroup.make(
   Rpc.make("Notify", { payload: { value: Schema.String } })
 )
 
+const FallbackGroup = RpcGroup.make(
+  Rpc.make("hello", { success: Schema.String }),
+  Rpc.fallback("extension")
+)
+
 describe("RpcClientError", () => {
   it("exposes the original worker failure to Cause.pretty", () => {
     const cause = new Error("worker script missing")
@@ -1848,6 +1853,75 @@ describe("RpcClient", () => {
       assert.instanceOf(error, MethodNotFound)
       assert.strictEqual(error.code, -32601)
       assert.strictEqual(error.message, "Method not found")
+    }))
+
+  it.effect("sends a fallback RPC as the method named in its payload", () =>
+    Effect.gen(function*() {
+      const frames = yield* Queue.unbounded<string>()
+      const sent = yield* Queue.unbounded<string>()
+      const socket = Socket.make({
+        reader: Effect.succeed({
+          pull: Queue.take(frames).pipe(Effect.map((frame) => [frame] as const)),
+          upgrade: Socket.SocketUpgradeError.unsupported
+        }),
+        writer: Effect.succeed({
+          write: (data) => typeof data === "string" ? Effect.asVoid(Queue.offer(sent, data)) : Effect.void,
+          writeAll: () => Effect.void
+        })
+      })
+      const protocol = yield* RpcClient.makeProtocolSocket().pipe(
+        Effect.provideService(Socket.Socket, socket),
+        Effect.provide(RpcSerialization.layerNdJsonRpc({ strict: true }))
+      )
+      const client = yield* RpcClient.make(FallbackGroup).pipe(
+        Effect.provideService(RpcClient.Protocol, protocol)
+      )
+
+      const call = yield* client.extension({ method: "_custom/extension", params: { a: 1 } }).pipe(Effect.forkChild)
+      const request = JSON.parse(yield* Queue.take(sent))
+      assert.isDefined(request.id)
+      assert.deepStrictEqual(request, {
+        jsonrpc: "2.0",
+        id: request.id,
+        method: "_custom/extension",
+        params: { a: 1 }
+      })
+      yield* Queue.offer(frames, JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { ok: true } }) + "\n")
+      assert.deepStrictEqual(yield* Fiber.join(call), { ok: true })
+
+      const notice = yield* client.extension({ method: "_custom/notice", params: { b: 2 } }, { discard: true }).pipe(
+        Effect.forkChild
+      )
+      assert.deepStrictEqual(JSON.parse(yield* Queue.take(sent)), {
+        jsonrpc: "2.0",
+        method: "_custom/notice",
+        params: { b: 2 }
+      })
+      yield* Effect.yieldNow
+      assert.deepStrictEqual(notice.pollUnsafe(), Exit.void)
+
+      const hello = yield* client.hello().pipe(Effect.forkChild)
+      const helloRequest = JSON.parse(yield* Queue.take(sent))
+      assert.deepStrictEqual(helloRequest, { jsonrpc: "2.0", id: helloRequest.id, method: "hello" })
+      yield* Queue.offer(frames, JSON.stringify({ jsonrpc: "2.0", id: helloRequest.id, result: "world" }) + "\n")
+      assert.strictEqual(yield* Fiber.join(hello), "world")
+    }))
+
+  it.effect("calls a fallback RPC under its own tag without serialization", () =>
+    Effect.gen(function*() {
+      const client = yield* RpcTest.makeClient(FallbackGroup).pipe(
+        Effect.provide(FallbackGroup.toLayer({
+          hello: () => Effect.succeed("world"),
+          extension: ({ method, params }) => Effect.succeed({ echoed: method, params })
+        }))
+      )
+
+      assert.strictEqual(yield* client.hello(), "world")
+      assert.deepStrictEqual(yield* client.extension({ method: "_custom/extension", params: { a: 1 } }), {
+        echoed: "_custom/extension",
+        params: { a: 1 }
+      })
+      assert.isUndefined(yield* client.extension({ method: "_custom/notice", params: null }, { discard: true }))
     }))
 
   it.effect("sends the cancellation notification when a strict JSON-RPC call is interrupted", () =>

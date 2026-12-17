@@ -693,6 +693,7 @@ export const make: <Rpcs extends Rpc.Any, const Flatten extends boolean = false>
       switch (message._tag) {
         case "Request": {
           const rpc = group.requests.get(message.tag)! as any as Rpc.AnyWithProps
+          const isFallback = Context.get(rpc.annotations, Rpc.Fallback)
           const collector = supportsTransferables ? Transferable.makeCollectorUnsafe() : undefined
 
           const fiber = Fiber.getCurrent()!
@@ -718,7 +719,9 @@ export const make: <Rpcs extends Rpc.Any, const Flatten extends boolean = false>
               return send(clientId, {
                 ...message,
                 id: message.id,
-                payload,
+                // a fallback RPC is sent as the method named in its payload
+                tag: isFallback ? payload.method : message.tag,
+                payload: isFallback ? payload.params : payload,
                 headers: Object.entries(message.headers)
               }, collector && collector.readUnsafe())
             }),

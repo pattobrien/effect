@@ -868,6 +868,15 @@ export const make: <Rpcs extends Rpc.Any>(
     return discardSchemas
   }
 
+  // the RPC that receives the methods the group does not declare
+  let fallback: Rpcs | undefined
+  for (const rpc of group.requests.values()) {
+    if (Context.get(rpc.annotations, Rpc.Fallback)) {
+      fallback = rpc
+      break
+    }
+  }
+
   type Client = {
     readonly id: number
     readonly schemas: Map<RequestId, Schemas>
@@ -1024,6 +1033,8 @@ export const make: <Rpcs extends Rpc.Any>(
     // instead of copied for every request
     const decoded = request as Types.Mutable<RequestEncoded>
     decoded.id = requestId
+    // an undeclared method runs as the fallback RPC
+    decoded.tag = schemas.tag
     decoded.payload = payload
     decoded.headers = headers as any
     return server.write(client.id, decoded as any, writeOptions)
@@ -1062,7 +1073,8 @@ export const make: <Rpcs extends Rpc.Any>(
             }
           }
         }
-        const rpc = group.requests.get(tag)
+        // only a method name can be passed to the fallback
+        const rpc = group.requests.get(tag) ?? (typeof tag === "string" ? fallback : undefined)
         if (!rpc) {
           return rejectRequest(client, request, "UnknownTag", `Unknown request tag: ${tag}`, requestId)
         }
@@ -1070,7 +1082,8 @@ export const make: <Rpcs extends Rpc.Any>(
         const replySchemas = !isNotification && request.discard === true
           ? getDiscardSchemas(rpc as any, schemas)
           : schemas
-        const decoded = schemas.decode(request.payload)
+        // the fallback's own tag is not a declared method
+        const decoded = schemas.decode(rpc === fallback ? { method: tag, params: request.payload } : request.payload)
         // The schema decoders evaluate eagerly, so a decode that needs no
         // services is already a resolved success and can skip the effect
         // wrappers.
