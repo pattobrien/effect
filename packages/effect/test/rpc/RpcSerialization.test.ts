@@ -547,11 +547,17 @@ describe("RpcSerialization", () => {
     for (const error of errors) assert.instanceOf(error, RpcSerialization.JsonRpcDecodeError)
   })
 
-  it("jsonRpc throws a refused message when there is no decode error handler", () => {
-    const parser = RpcSerialization.jsonRpc({ batches: false, strictIds: true }).makeUnsafe()
+  it("ndJsonRpc drops a refused message without a decode error handler and keeps its neighbours", () => {
+    const parser = RpcSerialization.ndJsonRpc({ batches: false, strictIds: true }).makeUnsafe()
+    const request = (id: string) => `{"jsonrpc":"2.0","id":${id},"method":"users.get"}`
 
-    assert.throws(() => parser.decode("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"users.get\"}]"))
-    assert.throws(() => parser.decode("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"users.get\"}"))
+    assert.deepStrictEqual(
+      parser.decode(`${request("1")}\n[${request("2")}]\n${request("null")}\n${request("3")}\n`),
+      [
+        { _tag: "Request", id: 1, tag: "users.get", payload: null, headers: [] },
+        { _tag: "Request", id: 3, tag: "users.get", payload: null, headers: [] }
+      ]
+    )
   })
 
   it("jsonRpc preserves empty string id across decode and encode", () => {

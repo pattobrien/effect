@@ -1468,7 +1468,8 @@ export const makeProtocolWithHttpEffect: (
         ? options.streamBufferSize ?? 16
         : undefined
     })
-    const parser = serialization.makeUnsafe()
+    const errors: Array<unknown> = []
+    const parser = serialization.makeUnsafe({ onDecodeError: (error) => errors.push(error) })
     const requestIds: Array<RequestId> = []
 
     const offer = (data: Uint8Array | string) =>
@@ -1517,6 +1518,10 @@ export const makeProtocolWithHttpEffect: (
       // @effect-diagnostics-next-line tryCatchInEffectGen:off
       try {
         const decoded = parser.decode(data) as ReadonlyArray<FromClientEncoded>
+        // A message that is refused does not cost the ones sent with it.
+        for (const error of errors.splice(0)) {
+          yield* client.write(ResponseDefectEncoded(encodeDefectUnsafe(error)))
+        }
         for (let i = 0; i < decoded.length; i++) {
           const message = decoded[i]
           if (message._tag === "Request") {
@@ -1970,7 +1975,8 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
 
   const onSocket = Effect.fnUntraced(function*(socket: Socket.Socket, headers?: ReadonlyArray<[string, string]>) {
     const scope = yield* Effect.scope
-    const parser = serialization.makeUnsafe()
+    const errors: Array<unknown> = []
+    const parser = serialization.makeUnsafe({ onDecodeError: (error) => errors.push(error) })
     const id = clientId++
     yield* Scope.addFinalizerExit(scope, () => {
       clients.delete(id)
@@ -2012,9 +2018,8 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
     const processData = (data: Uint8Array | string): Effect.Effect<void, Socket.SocketError> => {
       try {
         const decoded = parser.decode(data) as ReadonlyArray<FromClientEncoded>
-        if (decoded.length === 0) return Effect.void
         let i = 0
-        return Effect.whileLoop({
+        const requests = decoded.length === 0 ? Effect.void : Effect.whileLoop({
           while: () => i < decoded.length,
           body() {
             const message = decoded[i++]
@@ -2025,6 +2030,17 @@ const makeSocketProtocol = Effect.fnUntraced(function*(options?: {
           },
           step: constVoid
         })
+        if (errors.length === 0) return requests
+        // A message that is refused does not cost the ones sent with it.
+        return Effect.andThen(
+          Effect.forEach(
+            errors.splice(0),
+            (error) =>
+              Effect.ignoreCause(Effect.suspend(() => write(ResponseDefectEncoded(encodeDefectUnsafe(error))))),
+            { discard: true }
+          ),
+          requests
+        )
       } catch (cause) {
         // Best effort, so the connection still closes if the defect cannot be sent.
         const sendDefect = Effect.ignoreCause(

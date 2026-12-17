@@ -376,10 +376,12 @@ export const jsonRpc = (options?: {
  *
  * Protocols built on JSON-RPC often narrow it. Set `batches` to `false` to
  * refuse a JSON array, and `strictIds` to `true` to refuse a request whose
- * `id` is not a string or a safe integer, such as `null` or `1.5`. A refused
- * message is not dispatched. It is reported to `onDecodeError` as a
- * {@link JsonRpcDecodeError}, or thrown when there is no handler, and servers
- * answer it with code `-32600` and a `null` id.
+ * `id` is not a string or a safe integer, such as `null`, `1.5` or an integer
+ * above 2^53, which JSON parsing cannot return exactly. A refused
+ * message is not dispatched and does not affect the messages sent with it. It
+ * is reported to `onDecodeError` as a {@link JsonRpcDecodeError}, and servers
+ * answer it with code `-32600` and a `null` id. `batches` only refuses what is
+ * received: a client that batches its HTTP requests still sends arrays.
  *
  * @stability unstable
  * @category serialization
@@ -440,11 +442,9 @@ interface JsonRpcDecodeOptions {
   readonly onDecodeError: ((error: unknown) => void) | undefined
 }
 
-// A message refused by `batches` or `strictIds` is never decoded as before.
+// A message refused by `batches` or `strictIds` is dropped, with or without a handler.
 const refuseJsonRpcMessage = (options: JsonRpcDecodeOptions): void => {
-  const error = new JsonRpcDecodeError()
-  if (options.onDecodeError === undefined) throw error
-  options.onDecodeError(error)
+  options.onDecodeError?.(new JsonRpcDecodeError())
 }
 
 function decodeJsonRpcRaw(

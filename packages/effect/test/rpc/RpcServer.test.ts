@@ -1434,6 +1434,46 @@ describe("RpcServer", () => {
       assert.strictEqual(closeEvent.code, 1009)
     }))
 
+  it.effect("answers a refused socket message and the requests sent in the same chunk", () =>
+    Effect.gen(function*() {
+      const frames = yield* Queue.unbounded<string>()
+      const writes = yield* Queue.unbounded<string>()
+      const socket = Socket.make({
+        reader: Effect.succeed({
+          pull: Effect.map(Queue.take(frames), (frame) => [frame] as const),
+          upgrade: () => Effect.fail(new Socket.SocketError({ reason: new Socket.SocketUpgradeError({}) }))
+        }),
+        writer: Effect.succeed({
+          write: (chunk) => typeof chunk === "string" ? Effect.asVoid(Queue.offer(writes, chunk)) : Effect.void,
+          writeAll: () => Effect.void
+        })
+      })
+      const socketServer = SocketServer.SocketServer.of({
+        address: NetAddress.inetAddressFromStringUnsafe("127.0.0.1:0"),
+        run: (handler) => handler(socket).pipe(Effect.orDie, Effect.andThen(Effect.never))
+      })
+      const group = RpcGroup.make(Rpc.make("hello", { success: Schema.String }))
+      yield* Layer.launch(
+        RpcServer.layer(group).pipe(
+          Layer.provide(group.toLayerHandler("hello", () => Effect.succeed("world"))),
+          Layer.provide(RpcServer.layerProtocolSocketServer()),
+          Layer.provide(Layer.succeed(SocketServer.SocketServer, socketServer)),
+          Layer.provide(RpcSerialization.layerNdJsonRpc({ strict: true, batches: false, strictIds: true }))
+        )
+      ).pipe(Effect.forkScoped)
+
+      const request = (id: string) => `{"jsonrpc":"2.0","id":${id},"method":"hello"}`
+      yield* Queue.offer(frames, `${request("1")}\n[${request("2")}]\n${request("null")}\n${request("3")}\n`)
+      const replies = yield* Queue.takeN(writes, 4)
+      const invalidRequest = { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } }
+      assert.sameDeepMembers(replies.map((line) => JSON.parse(line)), [
+        invalidRequest,
+        invalidRequest,
+        { jsonrpc: "2.0", id: 1, result: "world" },
+        { jsonrpc: "2.0", id: 3, result: "world" }
+      ])
+    }))
+
   describe("idleTimeout", () => {
     const ping = "{\"_tag\":\"Ping\"}\n"
     const connect = Effect.fnUntraced(function*(options: {
