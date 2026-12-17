@@ -150,7 +150,8 @@ export class NdjsonDecodeError extends Data.TaggedError("NdjsonDecodeError")<{
 
 /**
  * Error reported to `onDecodeError` when valid JSON is not a JSON-RPC message
- * or batch, such as `42`, `{}` or `[]`.
+ * or batch, such as `42`, `{}` or `[]`, or is refused by the `batches` or
+ * `strictIds` options of the JSON-RPC serializations.
  *
  * @stability unstable
  * @category errors
@@ -295,7 +296,7 @@ export const ndjson: RpcSerialization["Service"] = makeNdjson()
  * decoded as RPC control messages.
  *
  * Set `strict` to `true` for plain JSON-RPC 2.0 peers. See {@link ndJsonRpc}
- * for what it changes.
+ * for what it changes, and for the `batches` and `strictIds` options.
  *
  * @stability unstable
  * @category serialization
@@ -305,6 +306,8 @@ export const jsonRpc = (options?: {
   readonly contentType?: string | undefined
   readonly controlMessages?: boolean | undefined
   readonly strict?: boolean | undefined
+  readonly batches?: boolean | undefined
+  readonly strictIds?: boolean | undefined
 }): RpcSerialization["Service"] =>
   RpcSerialization.of({
     contentType: options?.contentType ?? "application/json",
@@ -314,7 +317,13 @@ export const jsonRpc = (options?: {
     invalidRequestResponse: options?.strict === true ? jsonRpcInvalidRequestResponse : undefined,
     makeUnsafe: (parserOptions) => {
       const strict = options?.strict === true
-      const controlMessages = !strict && (options?.controlMessages ?? true)
+      const decodeOptions: JsonRpcDecodeOptions = {
+        controlMessages: !strict && (options?.controlMessages ?? true),
+        strict,
+        batches: options?.batches !== false,
+        strictIds: options?.strictIds === true,
+        onDecodeError: parserOptions?.onDecodeError
+      }
       const batches = new Map<string | number, {
         readonly size: number
         readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
@@ -324,7 +333,7 @@ export const jsonRpc = (options?: {
           const decoded: unknown = JSON.parse(
             typeof bytes === "string" ? bytes : decodeText(bytes)
           )
-          return decodeJsonRpcRaw(decoded, batches, controlMessages, strict, parserOptions?.onDecodeError)
+          return decodeJsonRpcRaw(decoded, batches, decodeOptions)
         },
         encode: (response) => {
           const frames = encodeJsonRpcFrames(response as any, batches, strict)
@@ -365,6 +374,13 @@ export const jsonRpc = (options?: {
  * - Decoding ignores Effect-only extensions, including headers, trace fields,
  *   discard flags, stream chunks and encoded causes.
  *
+ * Protocols built on JSON-RPC often narrow it. Set `batches` to `false` to
+ * refuse a JSON array, and `strictIds` to `true` to refuse a request whose
+ * `id` is not a string or a safe integer, such as `null` or `1.5`. A refused
+ * message is not dispatched. It is reported to `onDecodeError` as a
+ * {@link JsonRpcDecodeError}, or thrown when there is no handler, and servers
+ * answer it with code `-32600` and a `null` id.
+ *
  * @stability unstable
  * @category serialization
  * @since 4.0.0
@@ -374,6 +390,8 @@ export const ndJsonRpc = (options?: {
   readonly maxBufferSize?: number | "unbounded" | undefined
   readonly controlMessages?: boolean | undefined
   readonly strict?: boolean | undefined
+  readonly batches?: boolean | undefined
+  readonly strictIds?: boolean | undefined
 }): RpcSerialization["Service"] =>
   RpcSerialization.of({
     contentType: options?.contentType ?? "application/json-rpc",
@@ -383,9 +401,14 @@ export const ndJsonRpc = (options?: {
     invalidRequestResponse: options?.strict === true ? jsonRpcInvalidRequestResponse : undefined,
     makeUnsafe: (parserOptions) => {
       const parser = makeNdjson({ maxBufferSize: options?.maxBufferSize }).makeUnsafe(parserOptions)
-      const onDecodeError = parserOptions?.onDecodeError
       const strict = options?.strict === true
-      const controlMessages = !strict && (options?.controlMessages ?? true)
+      const decodeOptions: JsonRpcDecodeOptions = {
+        controlMessages: !strict && (options?.controlMessages ?? true),
+        strict,
+        batches: options?.batches !== false,
+        strictIds: options?.strictIds === true,
+        onDecodeError: parserOptions?.onDecodeError
+      }
       const batches = new Map<string, {
         readonly size: number
         readonly responses: Map<string, RpcMessage.FromServerEncoded>
@@ -396,7 +419,7 @@ export const ndJsonRpc = (options?: {
           if (frames.length === 0) return []
           const messages: Array<RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded> = []
           for (let i = 0; i < frames.length; i++) {
-            messages.push(...decodeJsonRpcRaw(frames[i], batches, controlMessages, strict, onDecodeError))
+            messages.push(...decodeJsonRpcRaw(frames[i], batches, decodeOptions))
           }
           return messages
         },
@@ -409,19 +432,37 @@ export const ndJsonRpc = (options?: {
     }
   })
 
+interface JsonRpcDecodeOptions {
+  readonly controlMessages: boolean
+  readonly strict: boolean
+  readonly batches: boolean
+  readonly strictIds: boolean
+  readonly onDecodeError: ((error: unknown) => void) | undefined
+}
+
+// A message refused by `batches` or `strictIds` is never decoded as before.
+const refuseJsonRpcMessage = (options: JsonRpcDecodeOptions): void => {
+  const error = new JsonRpcDecodeError()
+  if (options.onDecodeError === undefined) throw error
+  options.onDecodeError(error)
+}
+
 function decodeJsonRpcRaw(
   decoded: unknown,
   batches: Map<string | number, {
     readonly size: number
     readonly responses: Map<string | number, RpcMessage.FromServerEncoded>
   }>,
-  controlMessages: boolean,
-  strict: boolean,
-  onDecodeError: ((error: unknown) => void) | undefined
+  options: JsonRpcDecodeOptions
 ) {
+  const onDecodeError = options.onDecodeError
   // Without a handler, keep decoding every object as before.
   const isMessage = onDecodeError === undefined ? Predicate.isObject : isJsonRpcMessage
   if (Array.isArray(decoded)) {
+    if (!options.batches) {
+      refuseJsonRpcMessage(options)
+      return []
+    }
     if (decoded.length === 0) {
       onDecodeError?.(new JsonRpcDecodeError())
       return []
@@ -437,7 +478,8 @@ function decodeJsonRpcRaw(
         onDecodeError?.(new JsonRpcDecodeError())
         continue
       }
-      const message = decodeJsonRpcMessage(item as unknown as JsonRpcMessage, controlMessages, strict)
+      const message = decodeJsonRpcMessage(item as unknown as JsonRpcMessage, options)
+      if (message === undefined) continue
       messages.push(message)
       if (message._tag === "Request" && !message.isNotification) {
         batch.size++
@@ -446,7 +488,10 @@ function decodeJsonRpcRaw(
     }
     return messages
   }
-  if (isMessage(decoded)) return [decodeJsonRpcMessage(decoded as unknown as JsonRpcMessage, controlMessages, strict)]
+  if (isMessage(decoded)) {
+    const message = decodeJsonRpcMessage(decoded as unknown as JsonRpcMessage, options)
+    return message === undefined ? [] : [message]
+  }
   onDecodeError?.(new JsonRpcDecodeError())
   return []
 }
@@ -455,11 +500,14 @@ function decodeJsonRpcRaw(
 const isJsonRpcMessage = (u: unknown): u is { [x: PropertyKey]: unknown } =>
   Predicate.isObject(u) && (Object.hasOwn(u, "method") || Object.hasOwn(u, "result") || Object.hasOwn(u, "error"))
 
+const isStrictJsonRpcId = (id: unknown): boolean => typeof id === "string" || Number.isSafeInteger(id)
+
+// Returns `undefined` when the message is not dispatched.
 function decodeJsonRpcMessage(
   decoded: JsonRpcMessage,
-  controlMessages: boolean,
-  strict: boolean
-): RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded {
+  options: JsonRpcDecodeOptions
+): RpcMessage.FromClientEncoded | RpcMessage.FromServerEncoded | undefined {
+  const { controlMessages, strict } = options
   if (Object.hasOwn(decoded, "method")) {
     const request = decoded as JsonRpcRequest
     if (
@@ -476,6 +524,10 @@ function decodeJsonRpcMessage(
           requestId
         } as any :
         { _tag: tag } as any
+    }
+    if (options.strictIds && Object.hasOwn(request, "id") && !isStrictJsonRpcId(request.id)) {
+      refuseJsonRpcMessage(options)
+      return undefined
     }
     return {
       _tag: "Request",
@@ -850,6 +902,8 @@ export const layerJsonRpc = (options?: {
   readonly contentType?: string | undefined
   readonly controlMessages?: boolean | undefined
   readonly strict?: boolean | undefined
+  readonly batches?: boolean | undefined
+  readonly strictIds?: boolean | undefined
 }): Layer.Layer<RpcSerialization> => Layer.succeed(RpcSerialization)(jsonRpc(options))
 
 /**
@@ -865,6 +919,8 @@ export const layerNdJsonRpc = (options?: {
   readonly maxBufferSize?: number | "unbounded" | undefined
   readonly controlMessages?: boolean | undefined
   readonly strict?: boolean | undefined
+  readonly batches?: boolean | undefined
+  readonly strictIds?: boolean | undefined
 }): Layer.Layer<RpcSerialization> => Layer.succeed(RpcSerialization)(ndJsonRpc(options))
 
 /**
