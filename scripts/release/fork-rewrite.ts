@@ -8,7 +8,7 @@ const packages = ["packages/effect", "packages/platform/node"]
 
 for (const directory of packages) {
   const path = resolve(root, directory)
-  const { name } = JSON.parse(readFileSync(resolve(path, "package.json"), "utf8")) as { name: string }
+  const { name }: { name: string } = JSON.parse(readFileSync(resolve(path, "package.json"), "utf8"))
   const rewritten = rewriteSelfImports(path, name, forkName(name))
   const count = rewritten.reduce((total, file) => total + file.imports.length, 0)
   console.log(`${name}: rewrote ${count} self-imports in ${rewritten.length} files`)
