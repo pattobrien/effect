@@ -79,8 +79,8 @@ const makeServer = Effect.fnUntraced(function*(
   const harness = yield* makeHttpHarness(
     registrations.pipe(Layer.provideMerge(makeServerLayer({ name: "EventsServer", protocols: [modern], mode })))
   )
-  const post = (method: string, params: Record<string, unknown> = {}) =>
-    harness.post({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: metadata } }, {
+  const post = (method: string, params: Record<string, unknown> = {}, id = 1) =>
+    harness.post({ jsonrpc: "2.0", id, method, params: { ...params, _meta: metadata } }, {
       "MCP-Protocol-Version": modern.protocolVersion,
       "Mcp-Method": method,
       ...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {})
@@ -297,6 +297,109 @@ describe("McpServer events on a request-scoped endpoint", () => {
       yield* reader.cancel
       yield* Deferred.await(closed).pipe(Effect.timeout("1 second"))
     }))
+
+  it.live("keeps concurrent streams on one endpoint to their own events and subscription", () =>
+    Effect.gen(function*() {
+      const feeds = {
+        a: yield* Queue.unbounded<McpServer.EventStreamItem<typeof Incident.Type>>(),
+        b: yield* Queue.unbounded<McpServer.EventStreamItem<typeof Incident.Type>>()
+      }
+      const Team = McpServer.event({
+        name: "incident.team",
+        parameters: Schema.Struct({ team: Schema.Literals(["a", "b"]) }),
+        payload: Incident,
+        stream: ({ team }) => Effect.succeed({ cursor: null, items: Stream.fromQueue(feeds[team]) })
+      })
+      const { post } = yield* makeServer(Team, "request")
+      const open = Effect.fnUntraced(function*(team: "a" | "b", id: number) {
+        const reader = makeMcpSseReader(
+          yield* post("events/stream", { name: "incident.team", arguments: { team } }, id)
+        )
+        yield* Effect.addFinalizer(() => reader.cancel)
+        assert.strictEqual((yield* reader.take()).method, "notifications/events/active")
+        return reader
+      })
+      const [a, b] = yield* Effect.all([open("a", 11), open("b", 12)], { concurrency: "unbounded" })
+      const emit = (team: "a" | "b", n: number) =>
+        Queue.offer(feeds[team], {
+          _tag: "Event",
+          cursor: `${team}${n}`,
+          eventId: `${team}-${n}`,
+          timestamp: occurrence.timestamp,
+          data: { id: `${team}-${n}`, severity: n }
+        })
+      yield* emit("a", 1)
+      yield* emit("b", 1)
+      yield* emit("a", 2)
+      const received = Effect.fnUntraced(function*(reader: typeof a, count: number) {
+        const messages = []
+        for (let i = 0; i < count; i++) {
+          const message = yield* reader.take()
+          assert.strictEqual(message.method, "notifications/events/event")
+          messages.push(message.params)
+        }
+        return messages.map((params) =>
+          Predicate.hasProperty(params, "eventId") && Predicate.hasProperty(params, "_meta") &&
+            Predicate.hasProperty(params._meta, "io.modelcontextprotocol/subscriptionId")
+            ? [params.eventId, params._meta["io.modelcontextprotocol/subscriptionId"]]
+            : undefined
+        )
+      })
+      assert.deepStrictEqual(yield* received(a, 2), [["a-1", 11], ["a-2", 11]])
+      assert.deepStrictEqual(yield* received(b, 1), [["b-1", 12]])
+    }).pipe(Effect.timeout("2 seconds")))
+
+  it.live("ends the response when the stream's items end", () =>
+    Effect.gen(function*() {
+      const Finite = McpServer.event({
+        name: "incident.finite",
+        payload: Incident,
+        stream: () =>
+          Effect.succeed({ cursor: "c0", items: Stream.make({ _tag: "Event" as const, cursor: "c1", ...occurrence }) })
+      })
+      const { post } = yield* makeServer(Finite, "request")
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.finite" }, 7))
+      const messages = yield* reader.drain()
+      assert.deepStrictEqual(messages.map((message) => message.method ?? message.id), [
+        "notifications/events/active",
+        "notifications/events/event",
+        7
+      ])
+    }).pipe(Effect.timeout("2 seconds")))
+
+  it.live("stops the item producer and heartbeats when the client goes away", () =>
+    Effect.gen(function*() {
+      let produced = 0
+      const closed = yield* Deferred.make<void>()
+      const Ticking = McpServer.event({
+        name: "incident.ticking",
+        payload: Incident,
+        heartbeat: { min: "10 millis" },
+        stream: Effect.fnUntraced(function*() {
+          yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined))
+          return {
+            cursor: "c0",
+            items: Stream.fromEffectRepeat(
+              Effect.sleep("5 millis").pipe(
+                Effect.andThen(Effect.sync(() => ({ _tag: "Position" as const, cursor: `c${++produced}` })))
+              )
+            )
+          }
+        })
+      })
+      const { post } = yield* makeServer(Ticking, "request")
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.ticking", heartbeatMs: 10 }))
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/active")
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/heartbeat")
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/heartbeat")
+      assert.isAbove(produced, 0)
+
+      yield* reader.cancel
+      yield* Deferred.await(closed).pipe(Effect.timeout("1 second"))
+      const stopped = produced
+      yield* Effect.sleep("50 millis")
+      assert.strictEqual(produced, stopped)
+    }).pipe(Effect.timeout("3 seconds")))
 
   it.live("still answers subscriptions/listen with Method not found", () =>
     Effect.gen(function*() {

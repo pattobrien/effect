@@ -1922,6 +1922,7 @@ const runWithRuntime = Effect.fnUntraced(function*(
   transport: "custom" | "http" | "stdio",
   requestScoped?: {
     readonly notifications: Queue.Dequeue<QueuedServerNotification>
+    readonly sendNotification: ReturnType<typeof makeNotificationSender>
     readonly handlers: Context.Context<never>
   }
 ) {
@@ -2008,7 +2009,7 @@ const runWithRuntime = Effect.fnUntraced(function*(
   // A bounded PubSub would let one slow listener block the shared worker and
   // legacy delivery. Each request scope releases its subscription on exit.
   const serverNotifications = yield* PubSub.unbounded<McpProtocolInternal.CanonicalServerNotification>()
-  const sendNotification = makeNotificationSender(runtime, protocol)
+  const sendNotification = requestScoped?.sendNotification ?? makeNotificationSender(runtime, protocol)
   const cancelRequest = (clientId: number, requestId: RpcMessage.RequestId) => {
     const requests = activeRequests.get(clientId)
     const key = requestKey(requestId)
@@ -3082,11 +3083,6 @@ export const layerHttpRequestScoped = <
     const serverOptions = { ...options, cacheHints: yield* normalizeCacheHints(options.cacheHints) }
     const server = yield* McpServer
     const { core, notificationDelivery } = serverState(server)
-    // Without server notifications there is no `subscriptions/listen`, so
-    // handlers hold no per-request state and read registrations from the
-    // shared core on every call. A push stream writes to the response of the
-    // POST that opened it. Request services still take precedence over the
-    // layer context captured here.
     const handlers = yield* (runtime.installHandlers({
       core,
       getListChangeRevision: () => notificationDelivery.listChangeRevision,
@@ -3118,15 +3114,13 @@ export const layerHttpRequestScoped = <
           Effect.provideService(RpcSerialization.RpcSerialization, mcpHttpSerialization)
         )
         const notifications = yield* Queue.make<QueuedServerNotification>()
-        yield* runWithRuntime(serverOptions, runtime, "http", { notifications, handlers }).pipe(
+        const sendNotification = makeNotificationSender(runtime, protocol)
+        yield* runWithRuntime(serverOptions, runtime, "http", { notifications, sendNotification, handlers }).pipe(
           Effect.provideService(RpcServer.Protocol, protocol),
           Effect.provideService(McpServer, server),
           Effect.forkScoped({ startImmediately: true })
         )
-        return yield* Effect.provideService(httpEffect, RequestDelivery, {
-          notifications,
-          sendNotification: makeNotificationSender(runtime, protocol)
-        })
+        return yield* Effect.provideService(httpEffect, RequestDelivery, { notifications, sendNotification })
       })
     )
   })).pipe(

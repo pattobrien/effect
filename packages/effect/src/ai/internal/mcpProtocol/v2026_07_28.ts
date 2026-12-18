@@ -381,8 +381,6 @@ export const makeHandlers = (
   const decodeUnsubscribeEventsResult = Schema.decodeUnknownEffect(McpEvents.UnsubscribeEvents.successSchema)
   const sendNotification = context.sendNotification
   const subscribeServerNotifications = context.subscribeServerNotifications
-  // A push stream needs only a notification channel; `subscriptions/listen`
-  // also needs the server's own notifications.
   const supportsSubscriptions = sendNotification !== undefined && subscribeServerNotifications !== undefined
   // Older adapters accept arbitrary JSON; this binding requires extension settings objects.
   const extensions = context.serverInfo.extensions === undefined ? undefined : Record.filter(
