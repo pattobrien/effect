@@ -11,7 +11,7 @@ interface Manifest {
   publishConfig?: Record<string, unknown>
 }
 
-const forkName = (name: string) =>
+export const forkName = (name: string) =>
   name === "effect" ? "@pattobrien/effect" : `@pattobrien/effect-${name.replace(/^@effect\//, "")}`
 
 const beforePacking = (pkg: Manifest, dir: string): Manifest => {

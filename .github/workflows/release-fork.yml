@@ -52,8 +52,10 @@ jobs:
           pnpm $FORK_PACKAGES build
           node scripts/copy-ai-docs.mjs
 
+      - name: Rewrite self-imports to the fork name
+        run: node scripts/release/fork-rewrite.ts
+
       - name: Pack the forked packages
-        if: github.event_name == 'pull_request'
         env:
           FORK_VERSION: ${{ steps.version.outputs.version }}
         run: >-
@@ -68,6 +70,27 @@ jobs:
           name: fork-packages
           path: ${{ runner.temp }}/fork-packages/*.tgz
           if-no-files-found: error
+
+      - name: Smoke test the packed packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          effect="$(ls "$RUNNER_TEMP/fork-packages/pattobrien-effect-$VERSION.tgz")"
+          platform="$(ls "$RUNNER_TEMP/fork-packages/pattobrien-effect-platform-node-$VERSION.tgz")"
+          cat > package.json <<EOF
+          {
+            "type": "module",
+            "dependencies": {
+              "effect": "file:$effect",
+              "@effect/platform-node": "file:$platform"
+            }
+          }
+          EOF
+          pnpm install
+          node --input-type=module -e 'await import("effect/Runtime"); await import("effect/ai/McpServer"); await import("effect/cluster/SingleRunner"); await import("@effect/platform-node/NodeMcpServer"); console.log("ok")'
 
       - name: Authenticate to GitHub Packages
         if: github.event_name != 'pull_request'
