@@ -1,10 +1,12 @@
 import { assert, describe, it } from "@effect/vitest"
 import * as McpProtocol from "effect/ai/McpProtocol"
 import * as McpServer from "effect/ai/McpServer"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import * as Layer from "effect/Layer"
+import * as Predicate from "effect/Predicate"
 import * as Queue from "effect/Queue"
 import * as Schema from "effect/Schema"
 import * as Stream from "effect/Stream"
@@ -71,13 +73,14 @@ const makeServer = Effect.fnUntraced(function*(
     IncidentCreated,
     PollOnly,
     SecretPollOnly
-  )
+  ),
+  mode: "server" | "request" = "server"
 ) {
   const harness = yield* makeHttpHarness(
-    registrations.pipe(Layer.provideMerge(makeServerLayer({ name: "EventsServer", protocols: [modern] })))
+    registrations.pipe(Layer.provideMerge(makeServerLayer({ name: "EventsServer", protocols: [modern], mode })))
   )
-  const post = (method: string, params: Record<string, unknown> = {}) =>
-    harness.post({ jsonrpc: "2.0", id: 1, method, params: { ...params, _meta: metadata } }, {
+  const post = (method: string, params: Record<string, unknown> = {}, id = 1) =>
+    harness.post({ jsonrpc: "2.0", id, method, params: { ...params, _meta: metadata } }, {
       "MCP-Protocol-Version": modern.protocolVersion,
       "Mcp-Method": method,
       ...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {})
@@ -137,7 +140,7 @@ describe("McpServer events", () => {
         )
         const active = yield* reader.take()
         yield* reader.cancel
-        return active.params.heartbeatMs
+        return Predicate.hasProperty(active.params, "heartbeatMs") ? active.params.heartbeatMs : undefined
       })
       assert.deepStrictEqual(
         [
@@ -219,5 +222,189 @@ describe("McpServer events", () => {
       assert.strictEqual(refreshed.truncated, true)
       assert.strictEqual(refreshed.cursor, "c2")
       assert.strictEqual((yield* subscribe("c2")).result.truncated, false)
+    }))
+})
+
+describe("McpServer events on a request-scoped endpoint", () => {
+  it.live("offers push and streams the active notification, an event and a heartbeat", () =>
+    Effect.gen(function*() {
+      const Fast = McpServer.event({
+        name: "incident.fast",
+        payload: Incident,
+        heartbeat: { min: "20 millis" },
+        stream: () =>
+          Effect.succeed({
+            cursor: "c0",
+            items: Stream.concat(Stream.make({ _tag: "Event" as const, cursor: "c1", ...occurrence }), Stream.never)
+          })
+      })
+      const { call, post } = yield* makeServer(Layer.mergeAll(Fast, PollOnly), "request")
+
+      const list = yield* call("events/list")
+      assert.deepStrictEqual(
+        list.result.events.map((event: any) => [event.name, event.delivery]),
+        [["incident.fast", ["push"]], ["audit.logged", ["poll"]]]
+      )
+
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.fast", heartbeatMs: 20 }))
+      yield* Effect.addFinalizer(() => reader.cancel)
+      const active = yield* reader.take()
+      assert.strictEqual(active.method, "notifications/events/active")
+      assert.deepInclude(active.params, {
+        cursor: "c0",
+        truncated: false,
+        heartbeatMs: 20,
+        _meta: { "io.modelcontextprotocol/subscriptionId": 1 }
+      })
+      const event = yield* reader.take()
+      assert.strictEqual(event.method, "notifications/events/event")
+      assert.deepInclude(event.params, { ...occurrence, name: "incident.fast", cursor: "c1" })
+      const heartbeat = yield* reader.take()
+      assert.strictEqual(heartbeat.method, "notifications/events/heartbeat")
+      assert.deepInclude(heartbeat.params, { cursor: "c1" })
+    }).pipe(Effect.timeout("2 seconds")))
+
+  it.live("answers a stream it cannot open with a plain JSON error", () =>
+    Effect.gen(function*() {
+      const { post } = yield* makeServer(undefined, "request")
+      for (const [name, code] of [["audit.logged", -32026], ["incident.missing", -32023]] as const) {
+        const response = yield* post("events/stream", { name })
+        assert.match(response.headers.get("content-type") ?? "", /^application\/json/, name)
+        const message = (yield* readMcpHttpResponse(response)) as any
+        assert.strictEqual(message.error.code, code, name)
+      }
+    }))
+
+  it.live("closes the stream's scope when the client goes away", () =>
+    Effect.gen(function*() {
+      const opened = yield* Deferred.make<void>()
+      const closed = yield* Deferred.make<void>()
+      const Scoped = McpServer.event({
+        name: "incident.scoped",
+        payload: Incident,
+        stream: Effect.fnUntraced(function*() {
+          yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined))
+          yield* Deferred.succeed(opened, undefined)
+          return { cursor: "c0", items: Stream.never }
+        })
+      })
+      const { post } = yield* makeServer(Scoped, "request")
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.scoped" }))
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/active")
+      yield* Deferred.await(opened)
+      assert.isFalse(yield* Deferred.isDone(closed))
+
+      yield* reader.cancel
+      yield* Deferred.await(closed).pipe(Effect.timeout("1 second"))
+    }))
+
+  it.live("keeps concurrent streams on one endpoint to their own events and subscription", () =>
+    Effect.gen(function*() {
+      const feeds = {
+        a: yield* Queue.unbounded<McpServer.EventStreamItem<typeof Incident.Type>>(),
+        b: yield* Queue.unbounded<McpServer.EventStreamItem<typeof Incident.Type>>()
+      }
+      const Team = McpServer.event({
+        name: "incident.team",
+        parameters: Schema.Struct({ team: Schema.Literals(["a", "b"]) }),
+        payload: Incident,
+        stream: ({ team }) => Effect.succeed({ cursor: null, items: Stream.fromQueue(feeds[team]) })
+      })
+      const { post } = yield* makeServer(Team, "request")
+      const open = Effect.fnUntraced(function*(team: "a" | "b", id: number) {
+        const reader = makeMcpSseReader(
+          yield* post("events/stream", { name: "incident.team", arguments: { team } }, id)
+        )
+        yield* Effect.addFinalizer(() => reader.cancel)
+        assert.strictEqual((yield* reader.take()).method, "notifications/events/active")
+        return reader
+      })
+      const [a, b] = yield* Effect.all([open("a", 11), open("b", 12)], { concurrency: "unbounded" })
+      const emit = (team: "a" | "b", n: number) =>
+        Queue.offer(feeds[team], {
+          _tag: "Event",
+          cursor: `${team}${n}`,
+          eventId: `${team}-${n}`,
+          timestamp: occurrence.timestamp,
+          data: { id: `${team}-${n}`, severity: n }
+        })
+      yield* emit("a", 1)
+      yield* emit("b", 1)
+      yield* emit("a", 2)
+      const received = Effect.fnUntraced(function*(reader: typeof a, count: number) {
+        const messages = []
+        for (let i = 0; i < count; i++) {
+          const message = yield* reader.take()
+          assert.strictEqual(message.method, "notifications/events/event")
+          messages.push(message.params)
+        }
+        return messages.map((params) =>
+          Predicate.hasProperty(params, "eventId") && Predicate.hasProperty(params, "_meta") &&
+            Predicate.hasProperty(params._meta, "io.modelcontextprotocol/subscriptionId")
+            ? [params.eventId, params._meta["io.modelcontextprotocol/subscriptionId"]]
+            : undefined
+        )
+      })
+      assert.deepStrictEqual(yield* received(a, 2), [["a-1", 11], ["a-2", 11]])
+      assert.deepStrictEqual(yield* received(b, 1), [["b-1", 12]])
+    }).pipe(Effect.timeout("2 seconds")))
+
+  it.live("ends the response when the stream's items end", () =>
+    Effect.gen(function*() {
+      const Finite = McpServer.event({
+        name: "incident.finite",
+        payload: Incident,
+        stream: () =>
+          Effect.succeed({ cursor: "c0", items: Stream.make({ _tag: "Event" as const, cursor: "c1", ...occurrence }) })
+      })
+      const { post } = yield* makeServer(Finite, "request")
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.finite" }, 7))
+      const messages = yield* reader.drain()
+      assert.deepStrictEqual(messages.map((message) => message.method ?? message.id), [
+        "notifications/events/active",
+        "notifications/events/event",
+        7
+      ])
+    }).pipe(Effect.timeout("2 seconds")))
+
+  it.live("stops the item producer and heartbeats when the client goes away", () =>
+    Effect.gen(function*() {
+      let produced = 0
+      const closed = yield* Deferred.make<void>()
+      const Ticking = McpServer.event({
+        name: "incident.ticking",
+        payload: Incident,
+        heartbeat: { min: "10 millis" },
+        stream: Effect.fnUntraced(function*() {
+          yield* Effect.addFinalizer(() => Deferred.succeed(closed, undefined))
+          return {
+            cursor: "c0",
+            items: Stream.fromEffectRepeat(
+              Effect.sleep("5 millis").pipe(
+                Effect.andThen(Effect.sync(() => ({ _tag: "Position" as const, cursor: `c${++produced}` })))
+              )
+            )
+          }
+        })
+      })
+      const { post } = yield* makeServer(Ticking, "request")
+      const reader = makeMcpSseReader(yield* post("events/stream", { name: "incident.ticking", heartbeatMs: 10 }))
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/active")
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/heartbeat")
+      assert.strictEqual((yield* reader.take()).method, "notifications/events/heartbeat")
+      assert.isAbove(produced, 0)
+
+      yield* reader.cancel
+      yield* Deferred.await(closed).pipe(Effect.timeout("1 second"))
+      const stopped = produced
+      yield* Effect.sleep("50 millis")
+      assert.strictEqual(produced, stopped)
+    }).pipe(Effect.timeout("3 seconds")))
+
+  it.live("still answers subscriptions/listen with Method not found", () =>
+    Effect.gen(function*() {
+      const { call } = yield* makeServer(undefined, "request")
+      const message = yield* call("subscriptions/listen", { notifications: { toolsListChanged: true } })
+      assert.strictEqual(message.error.code, -32601)
     }))
 })

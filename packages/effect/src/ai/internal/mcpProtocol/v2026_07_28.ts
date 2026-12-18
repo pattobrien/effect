@@ -380,7 +380,8 @@ export const makeHandlers = (
   const decodeSubscribeEventsResult = Schema.decodeUnknownEffect(McpEvents.SubscribeEvents.successSchema)
   const decodeUnsubscribeEventsResult = Schema.decodeUnknownEffect(McpEvents.UnsubscribeEvents.successSchema)
   const sendNotification = context.sendNotification
-  const supportsSubscriptions = sendNotification !== undefined
+  const subscribeServerNotifications = context.subscribeServerNotifications
+  const supportsSubscriptions = sendNotification !== undefined && subscribeServerNotifications !== undefined
   // Older adapters accept arbitrary JSON; this binding requires extension settings objects.
   const extensions = context.serverInfo.extensions === undefined ? undefined : Record.filter(
     context.serverInfo.extensions,
@@ -483,7 +484,7 @@ export const makeHandlers = (
       request: typeof McpSchema.SubscriptionsListen.payloadSchema.Type,
       { client, requestId }: { readonly client: Rpc.ServerClient; readonly requestId: RpcMessage.RequestId }
     ) {
-      if (sendNotification === undefined) {
+      if (sendNotification === undefined || subscribeServerNotifications === undefined) {
         return yield* new McpProtocol.ProtocolError({
           code: McpSchema.METHOD_NOT_FOUND,
           message: "Method not found: subscriptions/listen"
@@ -493,7 +494,7 @@ export const makeHandlers = (
       const eventsScope = yield* Scope.fork(yield* Effect.scope)
       // Ignore changes emitted before this subscription, even if delivery was deferred.
       const listChangeRevision = context.getListChangeRevision?.() ?? 0
-      const events = yield* Scope.provide(context.subscribeServerNotifications, eventsScope)
+      const events = yield* Scope.provide(subscribeServerNotifications, eventsScope)
       const honored = {
         ...(presence.tools && request.notifications.toolsListChanged === true
           ? { toolsListChanged: true }
@@ -780,7 +781,7 @@ export const makeHandlers = (
         const streams = event.delivery.includes("push")
         const delivery: Array<PublicMcpSchema.EventDelivery> = [
           // Without a notification channel nothing can be pushed.
-          ...event.delivery.filter((mode) => mode !== "push" || supportsSubscriptions),
+          ...event.delivery.filter((mode) => mode !== "push" || sendNotification !== undefined),
           ...(streams && webhooks !== undefined ? ["webhook" as const] : [])
         ]
         return delivery.length === 0 ? [] : [{ ...event, delivery }]
