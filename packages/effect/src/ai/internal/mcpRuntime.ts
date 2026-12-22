@@ -135,7 +135,7 @@ export type HttpAdmission =
 export interface HandlerInstallationOptions {
   readonly core: McpCore.McpCore
   readonly getListChangeRevision?: () => number
-  readonly subscribeServerNotifications: McpProtocol.HandlerInstallationContext["subscribeServerNotifications"]
+  readonly subscribeServerNotifications?: McpProtocol.HandlerInstallationContext["subscribeServerNotifications"]
   readonly sendNotification?: NonNullable<McpProtocol.HandlerInstallationContext["sendNotification"]>
   readonly awaitClientEnd?: McpProtocol.HandlerInstallationContext["awaitClientEnd"]
   readonly markSubscriptionCancelled?: NonNullable<

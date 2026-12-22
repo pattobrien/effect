@@ -133,10 +133,16 @@ interface ServerState {
 type WithState = McpServer["Service"] & { [stateKey]: ServerState }
 const serverState = (server: McpServer["Service"]): ServerState => (server as WithState)[stateKey]
 
-// Request-scoped HTTP servers deliver a request's own notifications through
-// that request's server instead of the shared notification queue.
-const RequestNotificationQueue = Context.Reference<Queue.Queue<QueuedServerNotification> | undefined>(
-  "effect/ai/McpServer/RequestNotificationQueue",
+// Request-scoped HTTP servers deliver a request's own notifications, and the
+// notifications of a push stream it opened, through that request's server
+// instead of the shared notification queue.
+const RequestDelivery = Context.Reference<
+  {
+    readonly notifications: Queue.Queue<QueuedServerNotification>
+    readonly sendNotification: ReturnType<typeof makeNotificationSender>
+  } | undefined
+>(
+  "effect/ai/McpServer/RequestDelivery",
   { defaultValue: () => undefined }
 )
 const RequestLiveness = Context.Reference<{ active: boolean } | undefined>(
@@ -1249,11 +1255,12 @@ export class McpServer extends Context.Service<McpServer, {
               })
             )
             // A request-scoped endpoint delivers its request's own progress and logs on that request's response.
-            const requestQueue = Context.get(fiber.context, RequestNotificationQueue)
+            const requestDelivery = Context.get(fiber.context, RequestDelivery)
             if (
-              requestQueue !== undefined && queued.requestContext !== undefined && isRequestNotification(notification)
+              requestDelivery !== undefined && queued.requestContext !== undefined &&
+              isRequestNotification(notification)
             ) {
-              Queue.offerUnsafe(requestQueue, queued)
+              Queue.offerUnsafe(requestDelivery.notifications, queued)
               return Effect.andThen(Deferred.await(delivered), acknowledge)
             }
             if (withoutSharedConsumer()) {
@@ -1867,6 +1874,38 @@ export const run: (options: {
   return yield* runWithRuntime({ ...options, cacheHints }, runtime, "custom")
 })
 
+const makeNotificationSender = (
+  runtime: McpRuntime.ServerRuntimeShape,
+  protocol: RpcServer.Protocol["Service"]
+) =>
+(
+  protocolVersion: string,
+  clientId: number,
+  notification: McpProtocol.ProjectedNotification
+): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const selectedProtocol = runtime.selectProtocol(protocolVersion)
+    const rpc = selectedProtocol.serverNotificationRpcs.requests.get(notification.tag)
+    if (rpc === undefined) {
+      return Effect.die(
+        `MCP protocol ${protocolVersion} does not define server notification ${notification.tag}`
+      )
+    }
+    return selectedProtocol.payloadCodecs(rpc).encode(notification.payload).pipe(
+      Effect.orDie,
+      Effect.flatMap((payload) =>
+        protocol.send(clientId, {
+          _tag: "Request",
+          id: "",
+          tag: notification.tag,
+          payload,
+          headers: [],
+          isNotification: true
+        })
+      )
+    )
+  })
+
 const runWithRuntime = Effect.fnUntraced(function*(
   options: {
     readonly name: string
@@ -1883,6 +1922,7 @@ const runWithRuntime = Effect.fnUntraced(function*(
   transport: "custom" | "http" | "stdio",
   requestScoped?: {
     readonly notifications: Queue.Dequeue<QueuedServerNotification>
+    readonly sendNotification: ReturnType<typeof makeNotificationSender>
     readonly handlers: Context.Context<never>
   }
 ) {
@@ -1969,33 +2009,7 @@ const runWithRuntime = Effect.fnUntraced(function*(
   // A bounded PubSub would let one slow listener block the shared worker and
   // legacy delivery. Each request scope releases its subscription on exit.
   const serverNotifications = yield* PubSub.unbounded<McpProtocolInternal.CanonicalServerNotification>()
-  const sendNotification = (
-    protocolVersion: string,
-    clientId: number,
-    notification: McpProtocol.ProjectedNotification
-  ) =>
-    Effect.suspend(() => {
-      const selectedProtocol = runtime.selectProtocol(protocolVersion)
-      const rpc = selectedProtocol.serverNotificationRpcs.requests.get(notification.tag)
-      if (rpc === undefined) {
-        return Effect.die(
-          `MCP protocol ${protocolVersion} does not define server notification ${notification.tag}`
-        )
-      }
-      return selectedProtocol.payloadCodecs(rpc).encode(notification.payload).pipe(
-        Effect.orDie,
-        Effect.flatMap((payload) =>
-          protocol.send(clientId, {
-            _tag: "Request",
-            id: "",
-            tag: notification.tag,
-            payload,
-            headers: [],
-            isNotification: true
-          })
-        )
-      )
-    })
+  const sendNotification = requestScoped?.sendNotification ?? makeNotificationSender(runtime, protocol)
   const cancelRequest = (clientId: number, requestId: RpcMessage.RequestId) => {
     const requests = activeRequests.get(clientId)
     const key = requestKey(requestId)
@@ -3005,12 +3019,17 @@ export const layerHttp = <
  * request's own progress and log notifications are supported. Legacy reverse
  * requests through `McpServer.elicit` are not available.
  *
+ * Event types registered with `stream` offer push delivery: `events/stream`
+ * writes the subscription's notifications and heartbeats to the response of
+ * the POST that opened it. The subscription's fibers and scope belong to that
+ * request, so they end when the response body ends or the client goes away.
+ *
  * Discovery advertises `listChanged: false`, `subscriptions/listen` returns
  * Method not found, and DELETE returns `405`. Request-scoped clients receive
  * no broadcast notifications such as list changes. Those still reach clients
  * of a `layerHttp` endpoint sharing the same `McpServer`, and are dropped when
  * no such endpoint exists. Use `layerHttp` on a long-lived host for sessions,
- * subscriptions, or legacy reverse requests.
+ * list-change and resource subscriptions, or legacy reverse requests.
  *
  * HTTP admission, origin checks, and JSON-RPC errors follow `layerHttp`.
  * Configuring a sessionful protocol through an untyped caller fails layer
@@ -3064,13 +3083,16 @@ export const layerHttpRequestScoped = <
     const serverOptions = { ...options, cacheHints: yield* normalizeCacheHints(options.cacheHints) }
     const server = yield* McpServer
     const { core, notificationDelivery } = serverState(server)
-    // Subscriptions are disabled, so handlers hold no per-request state and
-    // read registrations from the shared core on every call. Request services
-    // still take precedence over the layer context captured here.
     const handlers = yield* (runtime.installHandlers({
       core,
-      subscribeServerNotifications: Effect.die("Subscriptions are disabled for request-scoped MCP servers"),
       getListChangeRevision: () => notificationDelivery.listChangeRevision,
+      sendNotification: (protocolVersion, clientId, notification) =>
+        Effect.withFiber((fiber) => {
+          const delivery = Context.get(fiber.context, RequestDelivery)
+          return delivery === undefined
+            ? Effect.die("A request-scoped MCP notification was sent outside its request")
+            : delivery.sendNotification(protocolVersion, clientId, notification)
+        }),
       defaultLogLevel: yield* CurrentLogLevel,
       serverInfo: serverOptions
     }) as Effect.Effect<Context.Context<never>>)
@@ -3092,12 +3114,13 @@ export const layerHttpRequestScoped = <
           Effect.provideService(RpcSerialization.RpcSerialization, mcpHttpSerialization)
         )
         const notifications = yield* Queue.make<QueuedServerNotification>()
-        yield* runWithRuntime(serverOptions, runtime, "http", { notifications, handlers }).pipe(
+        const sendNotification = makeNotificationSender(runtime, protocol)
+        yield* runWithRuntime(serverOptions, runtime, "http", { notifications, sendNotification, handlers }).pipe(
           Effect.provideService(RpcServer.Protocol, protocol),
           Effect.provideService(McpServer, server),
           Effect.forkScoped({ startImmediately: true })
         )
-        return yield* Effect.provideService(httpEffect, RequestNotificationQueue, notifications)
+        return yield* Effect.provideService(httpEffect, RequestDelivery, { notifications, sendNotification })
       })
     )
   })).pipe(
